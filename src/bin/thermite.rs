@@ -114,6 +114,13 @@ enum Commands {
         /// run normally.
         #[arg(long)]
         dry_run: bool,
+
+        /// Bootstrap without rustc-(N-1) in the target release: build the
+        /// package once with upstream pre-built stage0 binaries in a
+        /// dedicated personal PPA ("the seed build"), then bootstrap the real
+        /// build from it. See the backport runbook Appendix D.
+        #[arg(long)]
+        stage0: bool,
     },
 
     /// Parse, explain, format, or bump Ubuntu rustc package version strings.
@@ -574,6 +581,7 @@ async fn run() -> Result<()> {
             git_remote,
             repo_dir,
             dry_run,
+            stage0,
         } => {
             let params = BackportParams::new(
                 &rust_version,
@@ -583,7 +591,8 @@ async fn run() -> Result<()> {
                 &git_remote,
                 lp_bug_number.as_deref(),
                 dry_run,
-            )?;
+            )?
+            .with_stage0(stage0);
 
             let repo_path = resolve_repo_dir(repo_dir)?;
 

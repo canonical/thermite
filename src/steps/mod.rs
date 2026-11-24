@@ -10,6 +10,7 @@ pub mod lintian;
 pub mod overlay;
 pub mod patches;
 pub mod ppa;
+pub mod stage0;
 pub mod tarball_fetch;
 pub mod uscan;
 pub mod vendor;

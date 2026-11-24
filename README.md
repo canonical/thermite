@@ -192,6 +192,13 @@ thermite backport [OPTIONS]
                                     [default: foundations]
   -d, --repo-dir          <PATH>    Debian source package root
                                     [default: current directory]
+      --dry-run                     Print hard-to-revert operations instead of
+                                    running them
+      --stage0                      Bootstrap without rustc-(N-1): build the
+                                    package first with upstream pre-built
+                                    stage0 binaries in a dedicated personal
+                                    PPA (runbook Appendix D), then bootstrap
+                                    the real build from it
 ```
 
 #### Example: backport Rust 1.85.0 from Noble to Jammy (with bug)
@@ -229,6 +236,30 @@ thermite -vv backport \
 Pass `-vv` to display a concise explanation of what each phase does and why,
 together with a link to the relevant section of the official docs.
 Pass `-v` (single) to print each external command without the explanations.
+
+#### Stage0 bootstrap (`--stage0`)
+
+The ordinary backport flow needs `rustc-(N-1)` to be packaged for the target
+release so the new compiler can bootstrap from it.  When that package does not
+exist for the target release at all, pass `--stage0` to bootstrap from the
+upstream Rust project's pre-built stage0 binaries instead, following the
+two-build procedure from the [backport runbook Appendix
+D](https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/#using-an-upstream-stage0-bootstrap-toolchain):
+
+1. **Seed build (Phase 7.5)** — thermite copies the prepared source tree into
+   a throwaway directory, retags it with a `~stage0` version marker, bundles
+   the upstream pre-built compilers as an `orig-stage0` tarball, temporarily
+   comments out the packaged-compiler build dependencies, and uploads the seed
+   source package to a dedicated personal PPA (e.g. `rustc-1.92-jammy-stage0`).
+   Its `rustc-N` / `cargo-N` binaries become the bootstrap compiler.
+2. **Real build (Phase 8 onwards)** — the ordinary workflow continues against
+   the untouched branch, with the seed PPA added as an sbuild extra repository
+   and as a dependency of the regular personal PPA.
+
+The seed build never leaves the personal PPA: it contains pre-built binaries
+and must not be uploaded to the staging PPA or the Archive.  Before the
+staging upload (Phase 12), thermite asks you to confirm with the team how the
+staging PPA resolves its bootstrap compiler.
 
 ### `thermite version`
 
@@ -525,6 +556,7 @@ start of each phase.
 | 5 | Provide orig tarball — reuse locally, download automatically from the staging PPA / Ubuntu archive, or regenerate with `uscan` | Interactive |
 | 6 | Provide orig-vendor tarball — reuse, download, or regenerate with `debian/rules vendor-tarball` | Interactive |
 | 7 | Disable autopkgtest self-build test in `debian/tests/control` | Automated |
+| 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA | Interactive |
 | 8 | Local build and bug fixing with `sbuild` (skippable) | Interactive |
 | 9 | Build source package with `dpkg-buildpackage -S` (skippable if `.dsc` exists) | Interactive |
 | 10 | Lintian checks on the source package (skippable) | Interactive |
