@@ -54,6 +54,14 @@ thermite makes heavy use of the `debian-packaging` skill.  This skill provides f
 thermite also uses the `lpcli` skill to create bug reports and manage interactions with Launchpad.  This skill is used in both the 'update' and 'backport' workflows to create bug reports for the work being done, and to manage interactions with Launchpad throughout the packaging process.
 
 ## Launchpad access
+Always prefer `lpcli` — the Rust library crate (`src/steps/launchpad.rs`) for
+programmatic use, or the `lpcli` CLI (see the `lpcli` skill) for interactive
+and ad-hoc queries — over contacting Launchpad directly (raw REST calls,
+`launchpadlib`, scraping launchpad.net pages, or hand-rolled HTTP). This keeps
+all Launchpad traffic through one audited client and lets us validate lpcli
+and collect feedback for the lpcli team. Do not bypass lpcli's URL trust
+validation or send credentials through other HTTP clients.
+
 Archive queries (compatibility checks in `src/steps/compat.rs`, tarball candidate
 enumeration in `src/steps/tarball_fetch.rs`) go through the `lpcli` library crate
 (git dependency pinned in `Cargo.toml`), wrapped by `src/steps/launchpad.rs`.
