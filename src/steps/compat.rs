@@ -4,7 +4,7 @@
 //! requirement on the target release, and what evidence supports that?
 //!
 //! - Satisfied from the archive: the required package/version is published
-//!   (checked with `rmadison` and `dpkg --compare-versions`).
+//!   (checked via the Launchpad API and `dpkg --compare-versions`).
 //! - Satisfied by the packaging: a common backporting fix is already applied
 //!   — vendored LLVM or libgit2, disabled dh-cargo, the pkg-config fallback,
 //!   a cmake-mozilla alternative.

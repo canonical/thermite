@@ -171,8 +171,6 @@ staging PPA autopkgtests.
 
 ### Phase 4 — Compatibility Checks (Interactive)
 
-### Phase 4 — Compatibility Checks (Interactive)
-
 - `compat::run_all_checks(repo_dir, release)` — for each of LLVM, libgit2, dh-cargo,
   pkgconf, cmake, and debhelper-compat, determine how the source package satisfies the
   requirement and report one outcome with its evidence:
