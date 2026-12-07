@@ -986,7 +986,8 @@ fn assess_llvm(repo_dir: &Path) -> PackagingState {
         };
     }
 
-    // Neither side has usable evidence — report what was and was not found.
+    // No vendored source and no usable system major — report what was and
+    // was not found.
     let mut evidence = vec![
         "system LLVM: no uncommented 'LLVM_VERSION = <N>' assignment in debian/rules".to_owned(),
         "vendored LLVM: no src/llvm-project/llvm/CMakeLists.txt (or \
@@ -1017,10 +1018,12 @@ fn assess_llvm(repo_dir: &Path) -> PackagingState {
                 .to_owned(),
         );
     }
-    PackagingState::Unknown {
-        summary: "cannot tell whether LLVM is used from the archive or vendored".to_owned(),
-        evidence,
-    }
+    let summary = if config_system_line.is_some() {
+        "system LLVM is configured but its major version could not be determined".to_owned()
+    } else {
+        "cannot tell whether LLVM is used from the archive or vendored".to_owned()
+    };
+    PackagingState::Unknown { summary, evidence }
 }
 
 /// Check whether the LLVM version required by the package is available in the
@@ -1806,7 +1809,8 @@ mod tests {
             "llvm-config = \"/usr/bin/llvm-config\"\n",
         );
         match assess_llvm(&repo) {
-            PackagingState::Unknown { evidence, .. } => {
+            PackagingState::Unknown { summary, evidence } => {
+                assert!(summary.contains("system LLVM is configured"));
                 let joined = evidence.join("\n");
                 assert!(joined.contains("/usr/bin/llvm-config"));
                 assert!(joined.contains("major version could not be determined"));
@@ -1903,7 +1907,8 @@ mod tests {
             "Files-Excluded:\n vendor/openssl-src-*\n",
         );
         match assess_llvm(&repo) {
-            PackagingState::Unknown { evidence, .. } => {
+            PackagingState::Unknown { summary, evidence } => {
+                assert!(summary.contains("cannot tell whether LLVM is used"));
                 let joined = evidence.join("\n");
                 assert!(joined.contains("LLVM_VERSION"));
                 assert!(joined.contains("src/llvm-project"));
