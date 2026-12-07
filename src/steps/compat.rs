@@ -1274,103 +1274,100 @@ fn assess_pkgconf(repo_dir: &Path) -> PackagingState {
     let pkgconf_entries = entries_for(&entries, "pkgconf");
     let pkg_config_entries = entries_for(&entries, "pkg-config");
 
-    match (pkgconf_entries.is_empty(), pkg_config_entries.is_empty()) {
-        (false, false) => {
-            // A deliberate alternative (`pkgconf | pkg-config`) works without
-            // the export — pkgconf ships the pkg-config drop-in binary.
-            if pkgconf_entries
+    if !pkgconf_entries.is_empty() {
+        // A deliberate alternative (`pkgconf | pkg-config`) works without the
+        // export — pkgconf ships the pkg-config drop-in binary. The two names
+        // in different entries are a half-done switch instead.
+        if pkg_config_entries.is_empty()
+            || pkgconf_entries
                 .iter()
                 .any(|entry| contains_word(entry, "pkg-config"))
-            {
-                PackagingState::Archive {
-                    requirement: Requirement::Single {
-                        package: "pkgconf".to_owned(),
-                        floor: None,
-                        ceiling: None,
-                    },
-                    evidence: pkgconf_entries
-                        .iter()
-                        .map(|entry| format!("debian/control: {entry}"))
-                        .collect(),
-                }
-            } else {
-                PackagingState::Unknown {
-                    summary: "both pkgconf and pkg-config appear in Build-Depends; remove \
-                         pkgconf if the pkg-config fallback was intended"
-                        .to_owned(),
-                    evidence: pkgconf_entries
-                        .iter()
-                        .chain(pkg_config_entries.iter())
-                        .map(|entry| format!("debian/control: {entry}"))
-                        .collect(),
-                }
-            }
-        }
-        (false, true) => PackagingState::Archive {
-            requirement: Requirement::Single {
-                package: "pkgconf".to_owned(),
-                floor: None,
-                ceiling: None,
-            },
-            evidence: pkgconf_entries
-                .iter()
-                .map(|entry| format!("debian/control: {entry}"))
-                .collect(),
-        },
-        (true, false) => {
-            let export = read_debian_file(repo_dir, "debian/rules")
-                .as_deref()
-                .and_then(pkg_config_setting);
-            let evidence: Vec<String> = pkg_config_entries
-                .iter()
-                .map(|entry| format!("debian/control: {entry}"))
-                .collect();
-            match export {
-                Some((true, lineno, line)) => {
-                    let mut evidence = evidence;
-                    evidence.push(format!("debian/rules:{lineno}: {line}"));
-                    PackagingState::SelfContained {
-                        summary: "already switched to pkg-config".to_owned(),
-                        evidence,
-                        issues: Vec::new(),
-                        tarball_regen: false,
+        {
+            let mut floor = None;
+            for entry in &pkgconf_entries {
+                for alt in entry.split('|') {
+                    if let Some((name, relations)) = parse_alternative(alt)
+                        && name == "pkgconf"
+                    {
+                        floor = bounds_from_relations(&relations).0.or(floor);
                     }
                 }
-                Some((false, lineno, line)) => PackagingState::SelfContained {
-                    summary: "pkg-config is declared but the debian/rules setting is not \
+            }
+            return PackagingState::Archive {
+                requirement: Requirement::Single {
+                    package: "pkgconf".to_owned(),
+                    floor,
+                    ceiling: None,
+                },
+                evidence: pkgconf_entries
+                    .iter()
+                    .map(|entry| format!("debian/control: {entry}"))
+                    .collect(),
+            };
+        }
+        return PackagingState::Unknown {
+            summary: "both pkgconf and pkg-config appear in Build-Depends; remove \
+                 pkgconf if the pkg-config fallback was intended"
+                .to_owned(),
+            evidence: pkgconf_entries
+                .iter()
+                .chain(pkg_config_entries.iter())
+                .map(|entry| format!("debian/control: {entry}"))
+                .collect(),
+        };
+    }
+    if !pkg_config_entries.is_empty() {
+        let export = read_debian_file(repo_dir, "debian/rules")
+            .as_deref()
+            .and_then(pkg_config_setting);
+        let evidence: Vec<String> = pkg_config_entries
+            .iter()
+            .map(|entry| format!("debian/control: {entry}"))
+            .collect();
+        return match export {
+            Some((true, lineno, line)) => {
+                let mut evidence = evidence;
+                evidence.push(format!("debian/rules:{lineno}: {line}"));
+                PackagingState::SelfContained {
+                    summary: "already switched to pkg-config".to_owned(),
+                    evidence,
+                    issues: Vec::new(),
+                    tarball_regen: false,
+                }
+            }
+            Some((false, lineno, line)) => PackagingState::SelfContained {
+                summary: "pkg-config is declared but the debian/rules setting is not \
                          exported"
-                        .to_owned(),
-                    evidence: {
-                        let mut evidence = evidence;
-                        evidence.push(format!("debian/rules:{lineno}: {line}"));
-                        evidence
-                    },
-                    issues: vec![format!(
-                        "export the setting (e.g. 'export PKG_CONFIG=pkg-config') so make \
+                    .to_owned(),
+                evidence: {
+                    let mut evidence = evidence;
+                    evidence.push(format!("debian/rules:{lineno}: {line}"));
+                    evidence
+                },
+                issues: vec![format!(
+                    "export the setting (e.g. 'export PKG_CONFIG=pkg-config') so make \
                          passes it to the build commands; as written ({line}) it only \
                          defines a make variable and never reaches the build"
-                    )],
-                    tarball_regen: false,
-                },
-                None => PackagingState::SelfContained {
-                    summary: "pkg-config is declared but debian/rules does not export \
+                )],
+                tarball_regen: false,
+            },
+            None => PackagingState::SelfContained {
+                summary: "pkg-config is declared but debian/rules does not export \
                          PKG_CONFIG=pkg-config"
-                        .to_owned(),
-                    evidence,
-                    issues: vec![
-                        "add 'export PKG_CONFIG=pkg-config' to debian/rules so Cargo uses \
+                    .to_owned(),
+                evidence,
+                issues: vec![
+                    "add 'export PKG_CONFIG=pkg-config' to debian/rules so Cargo uses \
                          pkg-config instead of pkgconf"
-                            .to_owned(),
-                    ],
-                    tarball_regen: false,
-                },
-            }
-        }
-        (true, true) => PackagingState::Unknown {
-            summary: "neither pkgconf nor pkg-config found in debian/control Build-Depends"
-                .to_owned(),
-            evidence: Vec::new(),
-        },
+                        .to_owned(),
+                ],
+                tarball_regen: false,
+            },
+        };
+    }
+    PackagingState::Unknown {
+        summary: "neither pkgconf nor pkg-config found in debian/control Build-Depends".to_owned(),
+        evidence: Vec::new(),
     }
 }
 
@@ -2333,11 +2330,54 @@ mod tests {
         );
         match assess_pkgconf(&repo) {
             PackagingState::Archive {
-                requirement: Requirement::Single { package, .. },
+                requirement: Requirement::Single { package, floor, .. },
                 evidence,
             } => {
                 assert_eq!(package, "pkgconf");
+                assert!(floor.is_none());
                 assert_eq!(evidence, vec!["debian/control: pkgconf | pkg-config"]);
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn assess_pkgconf_constraint_sets_floor() {
+        let repo = temp_repo();
+        write(
+            &repo,
+            "debian/control",
+            "Build-Depends:\n pkgconf (>= 1.9),\n",
+        );
+        match assess_pkgconf(&repo) {
+            PackagingState::Archive {
+                requirement: Requirement::Single { package, floor, .. },
+                ..
+            } => {
+                assert_eq!(package, "pkgconf");
+                assert_eq!(floor.as_deref(), Some("1.9"));
+            }
+            other => panic!("expected Archive, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn assess_pkgconf_alternative_with_constraint_sets_floor() {
+        let repo = temp_repo();
+        write(
+            &repo,
+            "debian/control",
+            "Build-Depends:\n pkgconf (>= 1.9) | pkg-config,\n",
+        );
+        match assess_pkgconf(&repo) {
+            PackagingState::Archive {
+                requirement: Requirement::Single { package, floor, .. },
+                ..
+            } => {
+                assert_eq!(package, "pkgconf");
+                assert_eq!(floor.as_deref(), Some("1.9"));
             }
             other => panic!("expected Archive, got {other:?}"),
         }
