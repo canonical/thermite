@@ -1359,10 +1359,30 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                     }
                 };
             }
-            1 => {
-                stage0_seed_ppa = Some(seed_ppa_ref.clone());
-                println!("  Continuing with existing seed PPA: {seed_ppa_ref}");
-            }
+            1 => match launchpad::ppa_exists(lpuser, &seed_ppa_name).await {
+                Ok(true) => {
+                    stage0_seed_ppa = Some(seed_ppa_ref.clone());
+                    println!("  Continuing with existing seed PPA: {seed_ppa_ref}");
+                }
+                Ok(false) => {
+                    println!("  WARNING: seed PPA {seed_ppa_ref} does not exist on Launchpad.");
+                    match prompt_select(
+                        "The real build cannot resolve its bootstrap compiler without it.",
+                        &["Continue anyway", "Abort"],
+                        0,
+                    ) {
+                        0 => stage0_seed_ppa = Some(seed_ppa_ref.clone()),
+                        _ => {
+                            println!("Aborted.");
+                            return Ok(());
+                        }
+                    }
+                }
+                Err(e) => {
+                    println!("  Could not check Launchpad for seed PPA {seed_ppa_ref}: {e}");
+                    stage0_seed_ppa = Some(seed_ppa_ref.clone());
+                }
+            },
             _ => {
                 println!("Aborted.");
                 return Ok(());
@@ -1441,7 +1461,7 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                 println!("Aborted.");
                 return Ok(());
             }
-            loop {
+            'ppa_build: loop {
                 match upload_to_personal_ppa(
                     params,
                     repo_dir,
@@ -1454,7 +1474,7 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                 )
                 .await
                 {
-                    Ok(()) => break,
+                    Ok(()) => {}
                     Err(e) => {
                         println!("  PPA source build or upload failed: {e}");
                         match prompt_select(
@@ -1466,13 +1486,13 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                             ],
                             0,
                         ) {
-                            0 => { /* retry with a bumped ~ppaN */ }
+                            0 => continue 'ppa_build,
                             1 => {
                                 println!(
                                     "  Warning: skipping the failed PPA build and \
                                      proceeding to the source package build."
                                 );
-                                break;
+                                break 'ppa_build;
                             }
                             _ => {
                                 println!("Aborted.");
@@ -1481,16 +1501,23 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                         }
                     }
                 }
-            }
-            print_personal_ppa_monitor_box(lpuser, &ppa_name);
-            if prompt_select(
-                "Confirm personal PPA build status.",
-                &["Build complete on all architectures — continue", "Abort"],
-                0,
-            ) != 0
-            {
-                println!("Aborted.");
-                return Ok(());
+                print_personal_ppa_monitor_box(lpuser, &ppa_name);
+                match prompt_select(
+                    "Confirm personal PPA build status.",
+                    &[
+                        "Build complete on all architectures — continue",
+                        "Build failed on Launchpad — fix and re-upload (~ppaN bumped automatically)",
+                        "Abort",
+                    ],
+                    0,
+                ) {
+                    0 => break 'ppa_build,
+                    1 => continue 'ppa_build,
+                    _ => {
+                        println!("Aborted.");
+                        return Ok(());
+                    }
+                }
             }
         }
         2 => {
@@ -1974,6 +2001,7 @@ async fn run_stage0_seed_build(
 
     let lpuser = &params.lpuser;
     let rust_short = rust_ver.short().to_string();
+    let pkg_name = format!("rustc-{rust_short}");
     let seed_ppa_name = format!("rustc-{rust_short}-{release}-stage0");
     let seed_ppa_ref = format!("{lpuser}/{seed_ppa_name}");
     let stage0_ver = stage0::stage0_version(new_version)?;
@@ -1994,8 +2022,18 @@ async fn run_stage0_seed_build(
     // Re-uploads get a fresh ~ppaN suffix, like the ordinary PPA build in
     // Phase 11. The suffix does not change the expected orig tarball names
     // (they are derived from the upstream component only).
-    let seed_n_str = prompt_input("Seed PPA upload number? [1]");
-    let seed_n: u32 = seed_n_str.parse().unwrap_or(1);
+    let seed_n = match launchpad::ppa_source_versions(lpuser, &seed_ppa_name, &pkg_name).await {
+        Ok(existing) => {
+            let n = ppa::next_ppa_upload_number(&stage0_ver, &existing, None);
+            println!("  Using version {stage0_ver}~ppa{n}.");
+            n
+        }
+        Err(e) => {
+            println!("  Could not query versions in {seed_ppa_ref} on Launchpad: {e}");
+            let input = prompt_input("Seed PPA upload number? [1]");
+            input.parse().unwrap_or(1)
+        }
+    };
     let seed_version = format!("{stage0_ver}~ppa{seed_n}");
     changelog::set_changelog_version(&seed_repo.join("debian/changelog"), &seed_version)?;
     println!("  Seed changelog version: {seed_version}");
@@ -2032,14 +2070,36 @@ async fn run_stage0_seed_build(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    if confirm_sink(
+    // The seed PPA must exist and be configured before the upload: the
+    // security pocket (ppa create sets it) and all processors (the ppa
+    // create default) are in place when the build is queued, so the build
+    // never runs against the wrong dependency set.
+    let seed_ppa_exists = match launchpad::ppa_exists(lpuser, &seed_ppa_name).await {
+        Ok(found) => found,
+        Err(e) => {
+            println!("  Could not check Launchpad for seed PPA {seed_ppa_ref}: {e}");
+            false
+        }
+    };
+    if seed_ppa_exists {
+        println!("  Seed PPA {seed_ppa_ref} already exists on Launchpad.");
+    } else if confirm_sink(
         params.dry_run,
         "Create stage0 seed PPA",
         &[&format!(" PPA: {seed_ppa_ref}")],
     ) {
-        let ppa_url = ppa::create_ppa(&seed_ppa_name).await?;
-        if !ppa_url.is_empty() {
-            println!("  PPA created: {ppa_url}");
+        match ppa::create_ppa(&seed_ppa_name, &[], Some("security")).await {
+            Ok(ppa_url) => {
+                if !ppa_url.is_empty() {
+                    println!("  PPA created: {ppa_url}");
+                }
+            }
+            // A private PPA is invisible to anonymous API queries, so the
+            // existence check can report "missing" for a PPA that is there;
+            // the upload below is the real gate.
+            Err(e) => println!(
+                "  ppa create failed: {e} — continuing; the upload fails if the PPA is missing."
+            ),
         }
     }
     if confirm_sink(
@@ -2066,9 +2126,9 @@ async fn run_stage0_seed_build(
             &format!("  rustc-{rust_short} and cargo-{rust_short}"),
             &format!("are published for {release} on every architecture."),
             "",
-            "Also configure the seed PPA like any personal PPA:",
-            "  1. Processors: enable ALL architectures (incl. riscv64).",
-            "  2. PPA Dependencies → Ubuntu dependencies: 'Security'.",
+            "The seed PPA is created with Ubuntu dependencies 'Security' and all",
+            "processors enabled (the ppa create defaults) — verify on the PPA page",
+            "if the creation step was skipped or failed.",
             "",
             "Disk usage: the seed tree and its tarballs stay on disk —",
             &format!("  {}", seed_parent.display()),
@@ -2237,11 +2297,24 @@ async fn run_interactive_local_build(
     }
 }
 
+/// The PPA dependencies a personal backport PPA needs.
+///
+/// The staging PPA provides the bootstrap compiler; the stage0 seed PPA is
+/// added when the run bootstraps from upstream stage0 binaries (runbook
+/// Appendix D).
+fn personal_ppa_dependencies(stage0_seed_ppa: Option<&str>) -> Vec<String> {
+    let mut dependencies = vec!["rust-toolchain/staging".to_owned()];
+    if let Some(seed_ppa) = stage0_seed_ppa {
+        dependencies.push(seed_ppa.to_owned());
+    }
+    dependencies
+}
+
 /// The Launchpad configuration steps a personal PPA needs before its first
 /// backport build.
 ///
 /// `ppa_url` is the PPA's Launchpad page, shown so the user can open it
-/// directly to apply the configuration.
+/// directly to verify the configuration.
 fn personal_ppa_config_lines(
     ppa_url: &str,
     rust_short: &str,
@@ -2250,25 +2323,77 @@ fn personal_ppa_config_lines(
     let mut lines = vec![
         format!("PPA page: {ppa_url}"),
         String::new(),
-        "After creation, configure the PPA on Launchpad:".to_owned(),
-        "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).".to_owned(),
-        "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.".to_owned(),
-        "     (Backports target the security pocket, not proposed.)".to_owned(),
-        "  3. Add ppa:rust-toolchain/staging as an explicit PPA dependency — it \
-         provides the bootstrap compiler."
+        "thermite configures the PPA via ppa-dev-tools at creation:".to_owned(),
+        "  1. Processors: all architectures (incl. riscv64) — the ppa create default.".to_owned(),
+        "  2. Ubuntu dependencies: 'Security' (backports target the security pocket).".to_owned(),
+        "  3. PPA dependency: ppa:rust-toolchain/staging — provides the bootstrap compiler."
             .to_owned(),
     ];
     if let Some(seed_ppa) = stage0_seed_ppa {
         lines.push(format!(
-            "  4. This backport was stage0-bootstrapped: add ppa:{seed_ppa} as an \
-             explicit PPA dependency — it provides the rustc-{rust_short}/cargo-{rust_short} \
-             binaries this build bootstraps from."
+            "  4. PPA dependency: ppa:{seed_ppa} — provides the rustc-{rust_short}/cargo-{rust_short} \
+             binaries this stage0-bootstrapped build compiles with."
         ));
     }
     lines
 }
 
+/// Ensure an existing personal PPA depends on the stage0 seed PPA.
+///
+/// A PPA that already exists was configured outside this run, so the seed
+/// dependency may be missing — without it the Launchpad build stalls in
+/// `Dependency wait` because the bootstrap compiler cannot be resolved.
+/// `ppa set --ppa-dependencies` adds the dependency; Launchpad rejects one
+/// that is already present, which means the PPA is configured. Any other
+/// failure falls back to a manual-configuration prompt so the workflow never
+/// proceeds silently misconfigured.
+///
+/// Returns `Ok(true)` to continue, `Ok(false)` when the user aborts.
+async fn ensure_stage0_dependency(
+    params: &BackportParams,
+    ppa_ref: &str,
+    stage0_seed_ppa: Option<&str>,
+) -> Result<bool> {
+    let Some(seed_ppa) = stage0_seed_ppa else {
+        return Ok(true);
+    };
+    if confirm_sink(
+        params.dry_run,
+        "Add stage0 seed PPA dependency",
+        &[
+            &format!("  PPA        : {ppa_ref}"),
+            &format!("  Dependency : ppa:{seed_ppa}"),
+        ],
+    ) {
+        match ppa::add_ppa_dependencies(ppa_ref, &[seed_ppa.to_owned()]).await {
+            Ok(()) => println!("  Dependency ppa:{seed_ppa} is in place."),
+            Err(e) => {
+                println!("  Could not set the PPA dependency automatically: {e}");
+                println!("  This is expected when the dependency is already configured;");
+                println!("  otherwise add it on the PPA page under 'Edit PPA Dependencies'.");
+                if prompt_select(
+                    &format!("Ensure {ppa_ref} depends on ppa:{seed_ppa}, then continue."),
+                    &["Dependency in place — continue", "Abort"],
+                    0,
+                ) != 0
+                {
+                    println!("Aborted.");
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Ensure the personal PPA exists, creating it on Launchpad when it does not.
+///
+/// The PPA is configured at creation time via `ppa-dev-tools`: the `security`
+/// pocket (backports target the security pocket) and the PPA dependencies
+/// that supply the bootstrap compiler — the staging PPA, plus the stage0 seed
+/// PPA when the run used `--stage0`. When the PPA already exists, only the
+/// stage0 seed dependency is ensured: a PPA configured outside this run may
+/// be missing it.
 ///
 /// Returns `Ok(true)` to continue, `Ok(false)` when the user aborts.
 ///
@@ -2298,7 +2423,7 @@ async fn ensure_personal_ppa(
                 0,
             ) {
                 0 => false,
-                1 => return Ok(true),
+                1 => return ensure_stage0_dependency(params, &ppa_ref, stage0_seed_ppa).await,
                 _ => return Ok(false),
             }
         }
@@ -2306,7 +2431,7 @@ async fn ensure_personal_ppa(
     if ppa_exists {
         println!("  PPA {ppa_ref} already exists on Launchpad.");
         println!("  PPA page: https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
-        return Ok(true);
+        return ensure_stage0_dependency(params, &ppa_ref, stage0_seed_ppa).await;
     }
 
     let ppa_url = format!("https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
@@ -2319,7 +2444,8 @@ async fn ensure_personal_ppa(
         "Create Launchpad PPA",
         &[&format!(" PPA: {ppa_ref}")],
     ) {
-        match ppa::create_ppa(ppa_name).await {
+        let dependencies = personal_ppa_dependencies(stage0_seed_ppa);
+        match ppa::create_ppa(ppa_name, &dependencies, Some("security")).await {
             Ok(ppa_url) => {
                 if !ppa_url.is_empty() {
                     println!("  PPA created: {ppa_url}");
@@ -2338,15 +2464,17 @@ async fn ensure_personal_ppa(
                 {
                     return Ok(false);
                 }
-                return Ok(true);
+                return ensure_stage0_dependency(params, &ppa_ref, stage0_seed_ppa).await;
             }
         }
     }
 
     // PPA dependencies must be in place before the first upload, or the
-    // Launchpad builder cannot resolve the bootstrap compiler.
+    // Launchpad builder cannot resolve the bootstrap compiler. thermite sets
+    // them via ppa-dev-tools; this pause lets the user verify (and fix in the
+    // browser) anything the tooling could not apply.
     if prompt_select(
-        "Configure the PPA (processors, dependencies) on Launchpad, then continue.",
+        "Verify the PPA configuration (processors, dependencies) on Launchpad, then continue.",
         &["PPA configured — continue", "Abort"],
         0,
     ) != 0
@@ -2649,8 +2777,8 @@ mod tests {
         let plain = personal_ppa_config_lines(ppa_url, "1.92", None);
         assert_eq!(
             plain.len(),
-            7,
-            "URL + blank + header + 3 config steps (step 2 wraps onto two lines): {plain:?}"
+            6,
+            "URL + blank + header + 3 automated config steps: {plain:?}"
         );
         assert!(plain.first().is_some_and(|l| l.contains(ppa_url)));
         assert!(
@@ -2658,6 +2786,7 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("ppa:rust-toolchain/staging"))
         );
+        assert!(plain.iter().any(|l| l.contains("'Security'")));
         assert!(!plain.iter().any(|l| l.contains("stage0")));
 
         let seeded =
@@ -2665,5 +2794,20 @@ mod tests {
         assert!(seeded.iter().any(|l| {
             l.contains("ppa:jdoe/rustc-1.92-jammy-stage0") && l.contains("cargo-1.92")
         }));
+    }
+
+    #[test]
+    fn personal_ppa_dependencies_stage0_seed_appended() {
+        assert_eq!(
+            personal_ppa_dependencies(None),
+            vec!["rust-toolchain/staging".to_owned()]
+        );
+        assert_eq!(
+            personal_ppa_dependencies(Some("jdoe/rustc-1.92-jammy-stage0")),
+            vec![
+                "rust-toolchain/staging".to_owned(),
+                "jdoe/rustc-1.92-jammy-stage0".to_owned()
+            ]
+        );
     }
 }

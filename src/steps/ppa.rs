@@ -4,11 +4,41 @@ use crate::error::Result;
 use crate::shell::run_command;
 use crate::types::package_version::strip_ppa_suffix;
 
-/// Create a new PPA using `ppa-dev-tools`.
+/// The `--ppa-dependencies` value for `ppa create` / `ppa set`:
+/// comma-separated `ppa:owner/name` addresses.
+fn ppa_dependencies_arg(dependencies: &[String]) -> String {
+    dependencies
+        .iter()
+        .map(|d| format!("ppa:{d}"))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+/// Create a new PPA using `ppa-dev-tools`, configuring the main-archive
+/// pocket and any explicit PPA dependencies at creation time so the PPA is
+/// build-ready before its first upload.
+///
+/// `ppa_dependencies` are `owner/name` references (e.g.
+/// `rust-toolchain/staging`). `pocket` is the Ubuntu dependency pocket
+/// (`security` for backports). All processors are enabled by default.
 ///
 /// Returns the URL of the newly created PPA.
-pub async fn create_ppa(name: &str) -> Result<String> {
-    let output = run_command("ppa", &["create", name], Path::new("."), &[]).await?;
+pub async fn create_ppa(
+    name: &str,
+    ppa_dependencies: &[String],
+    pocket: Option<&str>,
+) -> Result<String> {
+    let mut args: Vec<String> = vec!["create".to_owned(), name.to_owned()];
+    if let Some(pocket) = pocket {
+        args.push("--pocket".to_owned());
+        args.push(pocket.to_owned());
+    }
+    if !ppa_dependencies.is_empty() {
+        args.push("--ppa-dependencies".to_owned());
+        args.push(ppa_dependencies_arg(ppa_dependencies));
+    }
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let output = run_command("ppa", &arg_refs, Path::new("."), &[]).await?;
     // The ppa tool prints the PPA URL on stdout.
     let url = output
         .stdout
@@ -18,6 +48,24 @@ pub async fn create_ppa(name: &str) -> Result<String> {
         .trim()
         .to_owned();
     Ok(url)
+}
+
+/// Add PPA dependencies to an existing PPA via `ppa set --ppa-dependencies`.
+///
+/// `ppa_ref` and `dependencies` are `owner/name` references. `ppa-dev-tools`
+/// adds dependencies without checking whether they are already present, and
+/// Launchpad rejects a dependency that exists — callers treat that failure as
+/// "already configured".
+pub async fn add_ppa_dependencies(ppa_ref: &str, dependencies: &[String]) -> Result<()> {
+    let deps = ppa_dependencies_arg(dependencies);
+    let args = [
+        "set",
+        &format!("ppa:{ppa_ref}"),
+        "--ppa-dependencies",
+        &deps,
+    ];
+    run_command("ppa", &args, Path::new("."), &[]).await?;
+    Ok(())
 }
 
 /// Add a temporary PPA changelog entry with the version suffixed by
@@ -164,6 +212,19 @@ mod tests {
     use super::*;
 
     const BASE: &str = "1.92.0+dfsg~20.04-0ubuntu1~20.04.1";
+
+    #[test]
+    fn ppa_dependencies_arg_formats_addresses() {
+        let deps = vec![
+            "rust-toolchain/staging".to_owned(),
+            "jdoe/rustc-1.92-jammy-stage0".to_owned(),
+        ];
+        assert_eq!(
+            ppa_dependencies_arg(&deps),
+            "ppa:rust-toolchain/staging,ppa:jdoe/rustc-1.92-jammy-stage0"
+        );
+        assert_eq!(ppa_dependencies_arg(&[]), "");
+    }
 
     #[test]
     fn next_ppa_upload_number_starts_at_one() {
