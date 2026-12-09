@@ -137,6 +137,17 @@ Returns the list of `http…` lines from stdout.
 existing `~ppaN` suffix from `version_str` before appending `~ppa<upload_number>`, so
 re-uploads never stack suffixes.
 
+`create_ppa(name, ppa_dependencies, pocket)` creates the PPA with its Launchpad
+configuration applied at creation time: `--pocket <pocket>` sets the main-archive
+dependency (e.g. `security` for backports) and `--ppa-dependencies ppa:A,ppa:B` sets
+the explicit PPA dependencies (e.g. the staging PPA and the stage0 seed PPA). All
+processors (including riscv64) are the `ppa create` default.
+
+`add_ppa_dependencies(ppa_ref, dependencies)` adds PPA dependencies to an existing
+PPA via `ppa set --ppa-dependencies`. `ppa-dev-tools` adds dependencies without a
+duplicate check and Launchpad rejects one that is already present, so callers treat
+a failure as "already configured" and fall back to a manual prompt.
+
 `next_ppa_upload_number(base_version, existing_versions, local_max) -> u32` — the next
 free `~ppaN` for `base_version`: the highest number among the PPA's uploads of the same
 base version (any publication status) and `local_max` (uploads from earlier in this run
@@ -267,6 +278,9 @@ stage0 bootstrap toolchain"). All seed edits happen in a throwaway copy of the
 source tree (`<parent>/rustc-<X.Y>-stage0-seed/`); the branch is never touched.
 
 Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / abort.
+The skip path verifies `launchpad::ppa_exists()` for the seed PPA and warns (with a
+continue-anyway prompt) when it does not exist — Build 2 would otherwise be pointed
+at a nonexistent bootstrap source.
 
 0. `stage0::verify_seed_prerequisites(repo_dir)` — fail fast, before any
    expensive work, when `debian/control` no longer carries the
@@ -277,8 +291,11 @@ Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / ab
    (the Gate C fix may already have removed them).
 1. Copy the prepared working tree with `stage0::copy_tree()` (excludes `.git`,
    `.pc`, leftover `stage0/`).
-2. `prompt_input` for the seed PPA upload number (default 1) and rewrite the seed
-   tree's top changelog entry to the `~stage0` version via
+2. Derive the seed `~ppaN` upload number automatically from
+   `launchpad::ppa_source_versions()` (any publication status) via
+   `ppa::next_ppa_upload_number()` — a manual `prompt_input` number is only
+   requested when Launchpad cannot be queried — and rewrite the seed tree's
+   top changelog entry to the `~stage0` version via
    `changelog::set_changelog_version()`:
    `<X.Y.Z>+dfsg~<series>[.<bp_repack>]~stage0-0ubuntu<N>~<series>.<bp_rev>~ppa<K>`
    (derived with `stage0::stage0_version()`, which inserts `~stage0` via
@@ -303,8 +320,11 @@ Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / ab
    The architecture-restricted variant of § D.3 is not automated.
 7. `quilt_pop_all` + `clean_build_artifacts` + `run_dpkg_buildpackage_source` in
    the seed tree; locate the seed `.changes` with `find_changes_file_for()`.
-8. Create the seed PPA `rustc-<X.Y>-<release>-stage0` (`ppa::create_ppa`) and
-   upload (`ppa::dput_to_ppa`); both honour `--dry-run`.
+8. Ensure the seed PPA `rustc-<X.Y>-<release>-stage0` exists
+   (`launchpad::ppa_exists()`; created on demand via `ppa::create_ppa` with the
+   `security` pocket, so the pocket is set before the first upload) and upload
+   (`ppa::dput_to_ppa`); both honour `--dry-run`. A failed `ppa create` does
+   not abort — the upload is the real gate.
 9. Info-box: the stage0 tarball is large (slow upload/build); the user must
    confirm on Launchpad that BOTH `rustc-<X.Y>` and `cargo-<X.Y>` are published
    for the release on every architecture before continuing.
@@ -312,8 +332,9 @@ Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / ab
 Downstream effects of `--stage0`:
 
 - Phase 8 passes the seed PPA to sbuild as an additional `--extra-repository`.
-- Phase 11 instructs adding the seed PPA as an explicit PPA dependency of the
-  personal PPA (it provides the bootstrap compiler).
+- Phase 11 sets the seed PPA as an explicit PPA dependency of the personal PPA
+  (at creation time via `ppa create --ppa-dependencies`, or via `ppa set` when
+  the personal PPA already exists — it provides the bootstrap compiler).
 - Phase 12 requires explicit confirmation of the staging handoff: the staging PPA
   rebuilds the source and must resolve a bootstrap compiler another way. The
   seed source package must never be uploaded to staging or the Archive.
@@ -330,13 +351,16 @@ Downstream effects of `--stage0`:
       - `SbuildResult::Success` → break
       - `SbuildResult::Failure` → print info-box with build log path and common fix guidance;
         `prompt_continue`; loop.
-2. **Personal PPA build.** `ensure_personal_ppa()` then an upload loop over
-   `upload_to_personal_ppa()`: the changelog gets a temporary `~ppaN` suffix (computed
-   from every version ever uploaded to the PPA plus earlier uploads in this run), the
-   source package is built with `dpkg-buildpackage -S`, and the `.changes` file is
-   `dput` to `ppa:<lpuser>/<ppa-name>`. Failures offer "fix and re-upload"
-   (auto-bumped `~ppaN`), "skip despite failure", or abort; the changelog is restored
-   byte-for-byte after every attempt, so nothing PPA-specific is committed.
+2. **Personal PPA build.** `ensure_personal_ppa()` then a loop over
+   `upload_to_personal_ppa()` and the build-status confirmation: the changelog
+   gets a temporary `~ppaN` suffix (computed from every version ever uploaded
+   to the PPA plus earlier uploads in this run), the source package is built
+   with `dpkg-buildpackage -S`, and the `.changes` file is `dput` to
+   `ppa:<lpuser>/<ppa-name>`. Source-build/upload failures offer "fix and
+   re-upload" (auto-bumped `~ppaN`), "skip despite failure", or abort; a
+   failed Launchpad build at the confirmation prompt loops back into a
+   re-upload the same way. The changelog is restored byte-for-byte after
+   every attempt, so nothing PPA-specific is committed.
 3. **Skip** — the package was already built locally.
 
 The sbuild failure info-box lists the most common backporting issues (LLVM, libgit2,
@@ -362,11 +386,14 @@ backporting guide.
 - When Phase 8 already built in the personal PPA, `prompt_select` offers
   "Skip — already built in the personal PPA (Phase 8)" (default) or "Re-upload"
   (`~ppaN` bumped automatically).
-- `ensure_personal_ppa()` — checks `launchpad::ppa_exists()`; when missing, prints the
-  configuration steps (all processors incl. riscv64, `Security` pocket dependencies,
-  `ppa:rust-toolchain/staging` + stage0 seed PPA dependencies) and creates the PPA via
-  `ppa::create_ppa()` gated by `confirm_sink`; then waits for the user to apply the
-  Launchpad configuration before the first upload.
+- `ensure_personal_ppa()` — checks `launchpad::ppa_exists()`; when missing, prints
+  the configuration summary and creates the PPA via `ppa::create_ppa()` with the
+  `security` pocket and the staging PPA + stage0 seed PPA as PPA dependencies
+  (all processors are the `ppa create` default), gated by `confirm_sink`; when
+  the PPA already exists, `ensure_stage0_dependency()` adds the seed dependency
+  via `ppa::add_ppa_dependencies()` (treating "already present" as configured,
+  falling back to a manual prompt on any other failure). A pause before the
+  first upload lets the user verify the Launchpad configuration.
 - `upload_to_personal_ppa()` — strips any existing `~ppaN`, computes the next free
   `~ppaN` from `launchpad::ppa_source_versions()` (any publication status) plus the
   numbers used earlier in this run, adds the temporary changelog entry

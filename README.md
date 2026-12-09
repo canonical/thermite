@@ -254,7 +254,9 @@ D](https://documentation.ubuntu.com/project/maintainers/niche-package-maintenanc
    Its `rustc-N` / `cargo-N` binaries become the bootstrap compiler.
 2. **Real build (Phase 8 onwards)** — the ordinary workflow continues against
    the untouched branch, with the seed PPA added as an sbuild extra repository
-   and as a dependency of the regular personal PPA.
+   and set as a dependency of the regular personal PPA (thermite configures
+   the dependency with `ppa-dev-tools`, including when the personal PPA
+   already exists from an earlier run).
 
 The seed build never leaves the personal PPA: it contains pre-built binaries
 and must not be uploaded to the staging PPA or the Archive.  Before the
@@ -556,11 +558,11 @@ start of each phase.
 | 5 | Provide orig tarball — reuse locally, download automatically from the staging PPA / Ubuntu archive, or regenerate with `uscan` | Interactive |
 | 6 | Provide orig-vendor tarball — reuse, download, or regenerate with `debian/rules vendor-tarball` | Interactive |
 | 7 | Disable autopkgtest self-build test in `debian/tests/control` | Automated |
-| 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA | Interactive |
-| 8 | Build validation — local `sbuild` build in a clean chroot, or build in the personal PPA instead (source upload with an auto-bumped `~ppaN` version, never committed); skippable | Interactive |
+| 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA (created on demand with the `security` pocket; re-uploads get an auto-bumped `~ppaN`) | Interactive |
+| 8 | Build validation — local `sbuild` build in a clean chroot, or build in the personal PPA instead (source upload with an auto-bumped `~ppaN` version, never committed; a failed Launchpad build can be fixed and re-uploaded in the loop); skippable | Interactive |
 | 9 | Build source package with `dpkg-buildpackage -S` (skippable if `.dsc` exists) | Interactive |
 | 10 | Lintian checks on the source package (skippable) | Interactive |
-| 11 | PPA build — ensure the personal PPA exists (created on demand), upload with an auto-bumped `~ppaN` version (offered as a skip when Phase 8 already built there), verify all architectures | Interactive |
+| 11 | PPA build — ensure the personal PPA exists (created on demand with the `security` pocket and staging/seed PPA dependencies configured via `ppa-dev-tools`; an existing PPA gets the stage0 seed dependency ensured), upload with an auto-bumped `~ppaN` version (offered as a skip when Phase 8 already built there), verify all architectures | Interactive |
 | 12 | Staging PPA upload — update changelog and upload to `ppa:rust-toolchain/staging` | Interactive |
 | 13 | Autopkgtests — trigger and verify via `ppa tests` on the staging PPA | Interactive |
 | 14 | Push branch to the Foundations rustc repository | Interactive |
