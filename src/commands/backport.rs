@@ -2239,8 +2239,17 @@ async fn run_interactive_local_build(
 
 /// The Launchpad configuration steps a personal PPA needs before its first
 /// backport build.
-fn personal_ppa_config_lines(rust_short: &str, stage0_seed_ppa: Option<&str>) -> Vec<String> {
+///
+/// `ppa_url` is the PPA's Launchpad page, shown so the user can open it
+/// directly to apply the configuration.
+fn personal_ppa_config_lines(
+    ppa_url: &str,
+    rust_short: &str,
+    stage0_seed_ppa: Option<&str>,
+) -> Vec<String> {
     let mut lines = vec![
+        format!("PPA page: {ppa_url}"),
+        String::new(),
         "After creation, configure the PPA on Launchpad:".to_owned(),
         "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).".to_owned(),
         "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.".to_owned(),
@@ -2296,10 +2305,12 @@ async fn ensure_personal_ppa(
     };
     if ppa_exists {
         println!("  PPA {ppa_ref} already exists on Launchpad.");
+        println!("  PPA page: https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
         return Ok(true);
     }
 
-    let config_lines = personal_ppa_config_lines(rust_short, stage0_seed_ppa);
+    let ppa_url = format!("https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
+    let config_lines = personal_ppa_config_lines(&ppa_url, rust_short, stage0_seed_ppa);
     let config_refs: Vec<&str> = config_lines.iter().map(|s| s.as_str()).collect();
     print_info_box(&format!("Create personal PPA: {ppa_ref}"), &config_refs);
 
@@ -2633,13 +2644,15 @@ mod tests {
     }
 
     #[test]
-    fn personal_ppa_config_lines_include_stage0_dependency_when_seeded() {
-        let plain = personal_ppa_config_lines("1.92", None);
+    fn personal_ppa_config_lines_include_url_and_stage0_dependency_when_seeded() {
+        let ppa_url = "https://launchpad.net/~jdoe/+archive/ubuntu/rustc-1.92-jammy";
+        let plain = personal_ppa_config_lines(ppa_url, "1.92", None);
         assert_eq!(
             plain.len(),
-            5,
-            "header + 3 config steps (step 2 wraps onto two lines): {plain:?}"
+            7,
+            "URL + blank + header + 3 config steps (step 2 wraps onto two lines): {plain:?}"
         );
+        assert!(plain.first().is_some_and(|l| l.contains(ppa_url)));
         assert!(
             plain
                 .iter()
@@ -2647,7 +2660,8 @@ mod tests {
         );
         assert!(!plain.iter().any(|l| l.contains("stage0")));
 
-        let seeded = personal_ppa_config_lines("1.92", Some("jdoe/rustc-1.92-jammy-stage0"));
+        let seeded =
+            personal_ppa_config_lines(ppa_url, "1.92", Some("jdoe/rustc-1.92-jammy-stage0"));
         assert!(seeded.iter().any(|l| {
             l.contains("ppa:jdoe/rustc-1.92-jammy-stage0") && l.contains("cargo-1.92")
         }));
