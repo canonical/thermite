@@ -1913,6 +1913,11 @@ async fn run_stage0_seed_build(
             "Also configure the seed PPA like any personal PPA:",
             "  1. Processors: enable ALL architectures (incl. riscv64).",
             "  2. PPA Dependencies → Ubuntu dependencies: 'Security'.",
+            "",
+            "Disk usage: the seed tree and its tarballs stay on disk —",
+            &format!("  {}", seed_parent.display()),
+            "The tree is reused for seed re-uploads; delete it and the tarballs",
+            "once the backport is complete.",
         ],
     );
     if prompt_select(
