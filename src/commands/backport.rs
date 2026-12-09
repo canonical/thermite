@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use tracing::info;
@@ -5,8 +6,9 @@ use tracing::info;
 use crate::error::{Result, ThermiteError};
 use crate::shell;
 use crate::steps::{
-    build, changelog, compat, git, lintian, ppa, stage0, tarball_fetch, uscan, vendor,
+    build, changelog, compat, git, launchpad, lintian, ppa, stage0, tarball_fetch, uscan, vendor,
 };
+use crate::types::package_version::strip_ppa_suffix;
 use crate::types::params::BackportParams;
 use crate::types::versions::RustVersion;
 use crate::ui::{
@@ -136,12 +138,15 @@ const PHASE_DOCS: &[PhaseDoc] = &[
     },
     // Phase 8 — Local Build
     PhaseDoc {
-        explanation: "sbuild builds the package in a clean chroot on the host architecture, \
-            validating the packaging before a slow multi-architecture PPA build. \
-            'quilt pop -a' is run first to ensure patches are not pre-applied — sbuild \
-            applies them from scratch in the chroot and will fail if it finds them already \
-            in place. Most compatibility failures surface here and can be fixed \
-            iteratively.",
+        explanation: "Validates the packaging by building it. The default is a local \
+            'sbuild' build in a clean chroot on the host architecture ('quilt pop -a' \
+            runs first so sbuild applies patches from scratch); most compatibility \
+            failures surface here and can be fixed iteratively. Alternatively the \
+            personal PPA itself can serve as the build environment: thermite appends \
+            a '~ppaN' suffix to the version, builds the source package, and uploads \
+            it to 'ppa:<lpuser>/<ppa-name>' — fixes are re-uploaded with an \
+            automatically incremented '~ppaN', and PPA-specific changes are never \
+            committed to the branch.",
         anchor: "#local-build-and-bugfixing",
     },
     // Phase 9 — Build Source Package
@@ -1369,6 +1374,14 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     print_phase_header(8, "Local Build and Bug Fixing");
     print_phase_explanation(8);
 
+    // ~ppaN numbers already used in this run, keyed by base version. An
+    // upload made minutes ago may not be indexed by Launchpad yet, so this
+    // map keeps the counter monotonic across immediate re-uploads.
+    let mut ppa_uploads: HashMap<String, u32> = HashMap::new();
+    // Set when Phase 8 validated the build in the personal PPA instead of
+    // with sbuild, so Phase 11 can offer to skip the duplicate upload.
+    let mut phase8_ppa_build = false;
+
     // The bootstrap compiler comes from the staging PPA, or additionally from
     // the stage0 seed PPA when this backport used --stage0 (no packaged
     // rustc-(N-1) exists for the target release).
@@ -1377,30 +1390,35 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
         extra_repositories.push(ppa_extra_repository(seed_ppa, release));
     }
 
-    let mut sbuild_box: Vec<String> = vec![
-        "The local build may fail if the target Ubuntu release has older versions of certain dependencies. Use the Phase 4 compatibility guidance to diagnose failures.".to_owned(),
-        String::new(),
-        "Consult the backporting guide for detailed diagnostics:".to_owned(),
-        "  https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/".to_owned(),
-        String::new(),
-    ];
-    if let Some(seed_ppa) = &stage0_seed_ppa {
-        sbuild_box.push(
-            format!("sbuild will use ppa:rust-toolchain/staging and the stage0 seed PPA ppa:{seed_ppa} as extra repositories so the bootstrap compiler is available."),
-        );
-    } else {
-        sbuild_box.push(
-            "sbuild will use ppa:rust-toolchain/staging as an extra repository so the bootstrap compiler is available.".to_owned(),
-        );
-    }
-    let sbuild_box_refs: Vec<&str> = sbuild_box.iter().map(|s| s.as_str()).collect();
-    print_info_box("About to run sbuild", &sbuild_box_refs);
     match prompt_select(
-        "Ready to start the local build?",
-        &["Start build", "Skip — already built locally", "Abort"],
+        "How would you like to validate the build?",
+        &[
+            "Local sbuild build in a clean chroot",
+            "Build in the personal PPA instead of sbuild",
+            "Skip — already built locally",
+            "Abort",
+        ],
         0,
     ) {
         0 => {
+            let mut sbuild_box: Vec<String> = vec![
+                "The local build may fail if the target Ubuntu release has older versions of certain dependencies. Use the Phase 4 compatibility guidance to diagnose failures.".to_owned(),
+                String::new(),
+                "Consult the backporting guide for detailed diagnostics:".to_owned(),
+                "  https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/".to_owned(),
+                String::new(),
+            ];
+            if let Some(seed_ppa) = &stage0_seed_ppa {
+                sbuild_box.push(
+                    format!("sbuild will use ppa:rust-toolchain/staging and the stage0 seed PPA ppa:{seed_ppa} as extra repositories so the bootstrap compiler is available."),
+                );
+            } else {
+                sbuild_box.push(
+                    "sbuild will use ppa:rust-toolchain/staging as an extra repository so the bootstrap compiler is available.".to_owned(),
+                );
+            }
+            let sbuild_box_refs: Vec<&str> = sbuild_box.iter().map(|s| s.as_str()).collect();
+            print_info_box("About to run sbuild", &sbuild_box_refs);
             if !run_interactive_local_build(repo_dir, &parent_dir, release, &extra_repositories)
                 .await?
             {
@@ -1409,6 +1427,73 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
             }
         }
         1 => {
+            phase8_ppa_build = true;
+            println!("  Building in the personal PPA instead of locally with sbuild.");
+            if !ensure_personal_ppa(
+                params,
+                lpuser,
+                &ppa_name,
+                &rust_short.to_string(),
+                stage0_seed_ppa.as_deref(),
+            )
+            .await?
+            {
+                println!("Aborted.");
+                return Ok(());
+            }
+            loop {
+                match upload_to_personal_ppa(
+                    params,
+                    repo_dir,
+                    &parent_dir,
+                    &pkg_name,
+                    lpuser,
+                    &ppa_name,
+                    release,
+                    &mut ppa_uploads,
+                )
+                .await
+                {
+                    Ok(()) => break,
+                    Err(e) => {
+                        println!("  PPA source build or upload failed: {e}");
+                        match prompt_select(
+                            "PPA build failed. What would you like to do?",
+                            &[
+                                "Fix failure and re-upload (~ppaN bumped automatically)",
+                                "Skip — proceed despite failure",
+                                "Abort",
+                            ],
+                            0,
+                        ) {
+                            0 => { /* retry with a bumped ~ppaN */ }
+                            1 => {
+                                println!(
+                                    "  Warning: skipping the failed PPA build and \
+                                     proceeding to the source package build."
+                                );
+                                break;
+                            }
+                            _ => {
+                                println!("Aborted.");
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
+            }
+            print_personal_ppa_monitor_box(lpuser, &ppa_name);
+            if prompt_select(
+                "Confirm personal PPA build status.",
+                &["Build complete on all architectures — continue", "Abort"],
+                0,
+            ) != 0
+            {
+                println!("Aborted.");
+                return Ok(());
+            }
+        }
+        2 => {
             println!("  Local build skipped.");
         }
         _ => {
@@ -1554,91 +1639,75 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     print_phase_header(11, "PPA Build");
     print_phase_explanation(11);
 
-    let mut ppa_box: Vec<String> = vec![
-        "Before uploading to the staging PPA, build in a personal PPA first to confirm the package builds cleanly in the Launchpad build environment.".to_owned(),
-        String::new(),
-        format!("Suggested PPA name: {ppa_name}"),
-        String::new(),
-        "After PPA creation, configure it:".to_owned(),
-        "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).".to_owned(),
-        "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.".to_owned(),
-        "     (Backports target the security pocket, not proposed.)".to_owned(),
-        "  3. If bootstrapping from staging PPA, add ppa:rust-toolchain/staging as an explicit PPA dependency.".to_owned(),
-    ];
-    if let Some(seed_ppa) = &stage0_seed_ppa {
-        ppa_box.push(
-            format!("  4. This backport was stage0-bootstrapped: add ppa:{seed_ppa} as an explicit PPA dependency — it provides the rustc-{rust_short}/cargo-{rust_short} binaries this build bootstraps from."),
+    let mut skip_ppa_build = false;
+    if phase8_ppa_build {
+        print_info_box(
+            "Personal PPA build",
+            &[
+                &format!(
+                    "Phase 8 already built and uploaded {pkg_name} to ppa:{lpuser}/{ppa_name}."
+                ),
+                "",
+                "If you fixed packaging issues since (e.g. after lintian), re-uploading \
+                 bumps the ~ppaN version automatically; PPA-specific changes are never \
+                 committed to the branch.",
+            ],
         );
-    }
-    let ppa_box_refs: Vec<&str> = ppa_box.iter().map(|s| s.as_str()).collect();
-    print_info_box("Personal PPA build", &ppa_box_refs);
-
-    if confirm_sink(
-        params.dry_run,
-        "Create Launchpad PPA",
-        &[&format!(" PPA: {lpuser}/{ppa_name}")],
-    ) {
-        let ppa_url = ppa::create_ppa(&ppa_name).await?;
-        if !ppa_url.is_empty() {
-            println!("  PPA created: {ppa_url}");
+        match prompt_select(
+            "How would you like to proceed?",
+            &[
+                "Skip — already built in the personal PPA (Phase 8)",
+                "Re-upload to the personal PPA (~ppaN bumped automatically)",
+                "Abort",
+            ],
+            0,
+        ) {
+            0 => {
+                println!("  PPA build skipped — completed in Phase 8.");
+                skip_ppa_build = true;
+            }
+            1 => {}
+            _ => {
+                println!("Aborted.");
+                return Ok(());
+            }
         }
     }
+    if !skip_ppa_build {
+        if !ensure_personal_ppa(
+            params,
+            lpuser,
+            &ppa_name,
+            &rust_short.to_string(),
+            stage0_seed_ppa.as_deref(),
+        )
+        .await?
+        {
+            println!("Aborted.");
+            return Ok(());
+        }
+        upload_to_personal_ppa(
+            params,
+            repo_dir,
+            &parent_dir,
+            &pkg_name,
+            lpuser,
+            &ppa_name,
+            release,
+            &mut ppa_uploads,
+        )
+        .await?;
 
-    // M5: prompt for ~ppa<N> number (default 1) instead of hardcoding.
-    let ppa_n_str = prompt_input("PPA upload number? [1]");
-    let ppa_n: u32 = ppa_n_str.parse().unwrap_or(1);
-    println!("  Using ~ppa{ppa_n} suffix.");
-
-    // M3: quilt pop -a before dpkg-buildpackage -S.
-    info!("cleaning build artifacts before PPA source build");
-    build::quilt_pop_all(repo_dir).await?;
-    build::clean_build_artifacts(&parent_dir, repo_dir).await?;
-
-    ppa::add_ppa_changelog_entry(repo_dir, &new_version, release, ppa_n).await?;
-    build::run_dpkg_buildpackage_source(repo_dir).await?;
-
-    let changes_file =
-        find_changes_file_for(&parent_dir, &format!("{pkg_name}_{new_version}~ppa{ppa_n}"))?;
-    let ppa_ref = format!("{lpuser}/{ppa_name}");
-    let changes_name = changes_file
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    if confirm_sink(
-        params.dry_run,
-        "Upload source package to personal PPA",
-        &[
-            &format!("  PPA    : {ppa_ref}"),
-            &format!("  Package: {changes_name}"),
-        ],
-    ) {
-        ppa::dput_to_ppa(&ppa_ref, &changes_file).await?;
-    }
-
-    // Revert the temporary ~ppa<N> changelog entry.
-    git::restore_file(repo_dir, &changelog_path).await?;
-    println!("  Temporary PPA changelog entry reverted.");
-
-    print_info_box(
-        "Monitor your personal PPA build",
-        &[
-            &format!("  https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}/+builds"),
-            "",
-            "Wait for the build to succeed on all architectures before proceeding.",
-            "",
-            "If the riscv64 build fails with unrecognised RISC-V ISA extensions (only when LLVM is vendored), cherry-pick commits for the zicsr/zmmul extensions are listed in the official backport-rust guide.",
-            "",
-            "If a build fails with 'No space left on device' (LLVM or libgit2 vendoring), disk-space reduction steps are described in the official backport-rust guide.",
-        ],
-    );
-    if prompt_select(
-        "Confirm personal PPA build status.",
-        &["Build complete on all architectures — continue", "Abort"],
-        0,
-    ) != 0
-    {
-        println!("Aborted.");
-        return Ok(());
+        print_personal_ppa_monitor_box(lpuser, &ppa_name);
+        if prompt_select(
+            "Confirm personal PPA build status.",
+            &["Build complete on all architectures — continue", "Abort"],
+            0,
+        ) != 0
+        {
+            println!("Aborted.");
+            return Ok(());
+        }
     }
 
     // ── Phase 12: Staging PPA Upload ─────────────────────────────────────────
@@ -1686,7 +1755,9 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
         "Prepare the final changelog entry",
         &[
             "Edit the top changelog entry to:",
-            "  1. Remove the ~ppa<N> suffix from the version string (already done by the git restore above — verify the version looks correct; the staging upload uses the version as saved here).",
+            "  1. Remove the ~ppa<N> suffix from the version string (reverted automatically \
+             after each personal-PPA upload — verify the version looks correct; the staging \
+             upload uses the version as saved here).",
             "  2. Replace the placeholder description with a complete list of every change made during this backport, for example:",
             "",
             "       * Backport Rust X.Y to <release>",
@@ -2166,6 +2237,238 @@ async fn run_interactive_local_build(
     }
 }
 
+/// The Launchpad configuration steps a personal PPA needs before its first
+/// backport build.
+fn personal_ppa_config_lines(rust_short: &str, stage0_seed_ppa: Option<&str>) -> Vec<String> {
+    let mut lines = vec![
+        "After creation, configure the PPA on Launchpad:".to_owned(),
+        "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).".to_owned(),
+        "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.".to_owned(),
+        "     (Backports target the security pocket, not proposed.)".to_owned(),
+        "  3. Add ppa:rust-toolchain/staging as an explicit PPA dependency — it \
+         provides the bootstrap compiler."
+            .to_owned(),
+    ];
+    if let Some(seed_ppa) = stage0_seed_ppa {
+        lines.push(format!(
+            "  4. This backport was stage0-bootstrapped: add ppa:{seed_ppa} as an \
+             explicit PPA dependency — it provides the rustc-{rust_short}/cargo-{rust_short} \
+             binaries this build bootstraps from."
+        ));
+    }
+    lines
+}
+
+/// Ensure the personal PPA exists, creating it on Launchpad when it does not.
+///
+/// Returns `Ok(true)` to continue, `Ok(false)` when the user aborts.
+///
+/// When Launchpad cannot be queried (e.g. offline), the user decides whether
+/// to create the PPA anyway, assume it exists, or abort: a failed existence
+/// check must not kill the workflow, because `ppa create` and `dput` would
+/// still work.
+async fn ensure_personal_ppa(
+    params: &BackportParams,
+    lpuser: &str,
+    ppa_name: &str,
+    rust_short: &str,
+    stage0_seed_ppa: Option<&str>,
+) -> Result<bool> {
+    let ppa_ref = format!("{lpuser}/{ppa_name}");
+    let ppa_exists = match launchpad::ppa_exists(lpuser, ppa_name).await {
+        Ok(found) => found,
+        Err(e) => {
+            println!("  Could not check Launchpad for PPA {ppa_ref}: {e}");
+            match prompt_select(
+                "How would you like to proceed?",
+                &[
+                    "Create the PPA anyway",
+                    "Assume it already exists — continue",
+                    "Abort",
+                ],
+                0,
+            ) {
+                0 => false,
+                1 => return Ok(true),
+                _ => return Ok(false),
+            }
+        }
+    };
+    if ppa_exists {
+        println!("  PPA {ppa_ref} already exists on Launchpad.");
+        return Ok(true);
+    }
+
+    let config_lines = personal_ppa_config_lines(rust_short, stage0_seed_ppa);
+    let config_refs: Vec<&str> = config_lines.iter().map(|s| s.as_str()).collect();
+    print_info_box(&format!("Create personal PPA: {ppa_ref}"), &config_refs);
+
+    if confirm_sink(
+        params.dry_run,
+        "Create Launchpad PPA",
+        &[&format!(" PPA: {ppa_ref}")],
+    ) {
+        match ppa::create_ppa(ppa_name).await {
+            Ok(ppa_url) => {
+                if !ppa_url.is_empty() {
+                    println!("  PPA created: {ppa_url}");
+                }
+            }
+            Err(e) => {
+                // A private PPA is invisible to anonymous API queries, so the
+                // existence check above can report "missing" for a PPA that is
+                // actually there; offer to continue instead of failing hard.
+                println!("  ppa create failed: {e}");
+                if prompt_select(
+                    "How would you like to proceed?",
+                    &["Continue anyway (assume the PPA exists)", "Abort"],
+                    0,
+                ) != 0
+                {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+        }
+    }
+
+    // PPA dependencies must be in place before the first upload, or the
+    // Launchpad builder cannot resolve the bootstrap compiler.
+    if prompt_select(
+        "Configure the PPA (processors, dependencies) on Launchpad, then continue.",
+        &["PPA configured — continue", "Abort"],
+        0,
+    ) != 0
+    {
+        println!("Aborted.");
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// Build the source package with a temporary `~ppaN` suffix and upload it to
+/// the personal PPA.
+///
+/// The `~ppaN` number is derived from every version Launchpad has ever seen
+/// for this package in the PPA (any publication status — Launchpad rejects
+/// reusing a version even after deletion) plus the numbers used earlier in
+/// this run, so repeated uploads increase monotonically without colliding.
+/// The suffix is PPA-only: the changelog is restored to its exact pre-upload
+/// bytes afterwards, so PPA-specific changes are never committed and later
+/// phases (e.g. the staging upload) see the unsuffixed version.
+///
+/// # Errors
+///
+/// Propagates any failure from the quilt/artifact cleanup, the changelog
+/// edit, `dpkg-buildpackage -S`, the `.changes` lookup, or `dput`. The
+/// changelog restore runs before the error is returned.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "a private workflow helper mirroring run_stage0_seed_build's parameter style"
+)]
+async fn upload_to_personal_ppa(
+    params: &BackportParams,
+    repo_dir: &Path,
+    parent_dir: &Path,
+    pkg_name: &str,
+    lpuser: &str,
+    ppa_name: &str,
+    release: &str,
+    ppa_uploads: &mut HashMap<String, u32>,
+) -> Result<()> {
+    let changelog_path = repo_dir.join("debian/changelog");
+    // Base version = current changelog version with any ~ppaN stripped, so a
+    // re-run never stacks suffixes (~ppa1~ppa2).
+    let current_version = changelog::read_current_version(&changelog_path)?;
+    let (base_version, _) = strip_ppa_suffix(&current_version);
+    let ppa_ref = format!("{lpuser}/{ppa_name}");
+
+    let ppa_n = match launchpad::ppa_source_versions(lpuser, ppa_name, pkg_name).await {
+        Ok(existing) => {
+            let local_max = ppa_uploads.get(base_version).copied();
+            let n = ppa::next_ppa_upload_number(base_version, &existing, local_max);
+            if ppa::base_version_already_in_ppa(base_version, &existing) {
+                println!(
+                    "  Note: {pkg_name} {base_version} is already in {ppa_ref}; the ~ppaN \
+                     upload sorts below it and will be superseded by the final staging \
+                     upload."
+                );
+            }
+            println!("  Using version {base_version}~ppa{n}.");
+            n
+        }
+        Err(e) => {
+            // Launchpad unreachable: fall back to a manual number.
+            println!("  Could not query versions in {ppa_ref} on Launchpad: {e}");
+            let default = ppa_uploads.get(base_version).copied().unwrap_or(0) + 1;
+            let input = prompt_input(&format!("PPA upload number? [{default}]"));
+            let n: u32 = input.parse().unwrap_or(default);
+            println!("  Using version {base_version}~ppa{n}.");
+            n
+        }
+    };
+
+    // Snapshot the changelog so the temporary ~ppaN entry can be reverted
+    // byte-for-byte even when the tree carries uncommitted changelog edits.
+    let original_changelog = std::fs::read_to_string(&changelog_path)?;
+
+    let result: Result<()> = async {
+        info!("cleaning build artifacts before PPA source build");
+        build::quilt_pop_all(repo_dir).await?;
+        build::clean_build_artifacts(parent_dir, repo_dir).await?;
+
+        ppa::add_ppa_changelog_entry(repo_dir, base_version, release, ppa_n).await?;
+        build::run_dpkg_buildpackage_source(repo_dir).await?;
+
+        let changes_file =
+            find_changes_file_for(parent_dir, &format!("{pkg_name}_{base_version}~ppa{ppa_n}"))?;
+        let changes_name = changes_file
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if confirm_sink(
+            params.dry_run,
+            "Upload source package to personal PPA",
+            &[
+                &format!("  PPA    : {ppa_ref}"),
+                &format!("  Package: {changes_name}"),
+                &format!("  Version: {base_version}~ppa{ppa_n}"),
+            ],
+        ) {
+            ppa::dput_to_ppa(&ppa_ref, &changes_file).await?;
+        }
+        Ok(())
+    }
+    .await;
+
+    // The ~ppaN entry is PPA-only: always restore, on success and failure.
+    std::fs::write(&changelog_path, original_changelog)?;
+    println!("  Temporary ~ppa{ppa_n} changelog entry reverted.");
+
+    // Remember the number so an immediate re-upload bumps past it even before
+    // Launchpad indexes this upload.
+    if result.is_ok() {
+        ppa_uploads.insert(base_version.to_owned(), ppa_n);
+    }
+    result
+}
+
+/// Print the "Monitor your personal PPA build" box shown after each upload.
+fn print_personal_ppa_monitor_box(lpuser: &str, ppa_name: &str) {
+    print_info_box(
+        "Monitor your personal PPA build",
+        &[
+            &format!("  https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}/+builds"),
+            "",
+            "Wait for the build to succeed on all architectures before proceeding.",
+            "",
+            "If the riscv64 build fails with unrecognised RISC-V ISA extensions (only when LLVM is vendored), cherry-pick commits for the zicsr/zmmul extensions are listed in the official backport-rust guide.",
+            "",
+            "If a build fails with 'No space left on device' (LLVM or libgit2 vendoring), disk-space reduction steps are described in the official backport-rust guide.",
+        ],
+    );
+}
+
 // ── small helpers ─────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -2327,5 +2630,26 @@ mod tests {
             resolve_source_branch_name("resolute-1.85", "merge-1.85", false, false),
             None
         );
+    }
+
+    #[test]
+    fn personal_ppa_config_lines_include_stage0_dependency_when_seeded() {
+        let plain = personal_ppa_config_lines("1.92", None);
+        assert_eq!(
+            plain.len(),
+            5,
+            "header + 3 config steps (step 2 wraps onto two lines): {plain:?}"
+        );
+        assert!(
+            plain
+                .iter()
+                .any(|l| l.contains("ppa:rust-toolchain/staging"))
+        );
+        assert!(!plain.iter().any(|l| l.contains("stage0")));
+
+        let seeded = personal_ppa_config_lines("1.92", Some("jdoe/rustc-1.92-jammy-stage0"));
+        assert!(seeded.iter().any(|l| {
+            l.contains("ppa:jdoe/rustc-1.92-jammy-stage0") && l.contains("cargo-1.92")
+        }));
     }
 }

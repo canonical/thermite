@@ -133,6 +133,18 @@ ppa tests ppa:rust-toolchain/staging -p <pkg_name> --release <release> --show-ur
 ```
 Returns the list of `http…` lines from stdout.
 
+`add_ppa_changelog_entry(repo_dir, version_str, release, upload_number)` strips any
+existing `~ppaN` suffix from `version_str` before appending `~ppa<upload_number>`, so
+re-uploads never stack suffixes.
+
+`next_ppa_upload_number(base_version, existing_versions, local_max) -> u32` — the next
+free `~ppaN` for `base_version`: the highest number among the PPA's uploads of the same
+base version (any publication status) and `local_max` (uploads from earlier in this run
+that Launchpad may not have indexed yet), plus one; `1` when none exist.
+
+`base_version_already_in_ppa(base_version, existing_versions) -> bool` — whether the
+unsuffixed version is already in the PPA (the `~ppaN` upload then sorts below it).
+
 ---
 
 ## Workflow Phases
@@ -308,17 +320,28 @@ Downstream effects of `--stage0`:
 
 ### Phase 8 — Local Build and Bug Fixing (Interactive)
 
-Loop:
-1. `build::quilt_pop_all(repo_dir)` then `build::clean_build_artifacts(parent_dir, repo_dir)`
-2. `build::run_sbuild(repo_dir, release, extra_args)` with one `--extra-repository` per
-   bootstrap source — `ppa:rust-toolchain/staging`, plus the stage0 seed PPA when the
-   run used `--stage0` (see Phase 7.5) — so the bootstrap compiler resolves:
-   - `SbuildResult::Success` → break
-   - `SbuildResult::Failure` → print info-box with build log path and common fix guidance;
-     `prompt_continue`; loop.
+`prompt_select` chooses how the build is validated:
 
-The info-box lists the most common backporting issues (LLVM, libgit2, dh-cargo, pkgconf,
-cmake, OpenSSL) with brief fix instructions and a link to the full backporting guide.
+1. **Local sbuild build (default).** Loop:
+   1. `build::quilt_pop_all(repo_dir)` then `build::clean_build_artifacts(parent_dir, repo_dir)`
+   2. `build::run_sbuild(repo_dir, release, extra_args)` with one `--extra-repository` per
+      bootstrap source — `ppa:rust-toolchain/staging`, plus the stage0 seed PPA when the
+      run used `--stage0` (see Phase 7.5) — so the bootstrap compiler resolves:
+      - `SbuildResult::Success` → break
+      - `SbuildResult::Failure` → print info-box with build log path and common fix guidance;
+        `prompt_continue`; loop.
+2. **Personal PPA build.** `ensure_personal_ppa()` then an upload loop over
+   `upload_to_personal_ppa()`: the changelog gets a temporary `~ppaN` suffix (computed
+   from every version ever uploaded to the PPA plus earlier uploads in this run), the
+   source package is built with `dpkg-buildpackage -S`, and the `.changes` file is
+   `dput` to `ppa:<lpuser>/<ppa-name>`. Failures offer "fix and re-upload"
+   (auto-bumped `~ppaN`), "skip despite failure", or abort; the changelog is restored
+   byte-for-byte after every attempt, so nothing PPA-specific is committed.
+3. **Skip** — the package was already built locally.
+
+The sbuild failure info-box lists the most common backporting issues (LLVM, libgit2,
+dh-cargo, pkgconf, cmake, OpenSSL) with brief fix instructions and a link to the full
+backporting guide.
 
 ### Phase 9 — Build Source Package (Interactive)
 
@@ -336,13 +359,23 @@ cmake, OpenSSL) with brief fix instructions and a link to the full backporting g
 
 ### Phase 11 — PPA Build (Interactive)
 
-- Print info-box with suggested PPA name (`rustc-<X.Y>-<release>`).
-- Optionally create the PPA via `ppa::create_ppa()`.
-- `ppa::add_ppa_changelog_entry(repo_dir, new_version, release, 1)` — adds `~ppa1`.
-- `build::run_dpkg_buildpackage_source(repo_dir)`.
-- `find_changes_file_for(parent_dir, "<pkg>_<version>~ppa<N>")` → `ppa::dput_to_ppa("<lpuser>/<ppa_name>", changes)`.
-- `git::restore_file(repo_dir, debian/changelog)` — reverts the `~ppa1` entry.
-- Print PPA URL and `prompt_continue`.
+- When Phase 8 already built in the personal PPA, `prompt_select` offers
+  "Skip — already built in the personal PPA (Phase 8)" (default) or "Re-upload"
+  (`~ppaN` bumped automatically).
+- `ensure_personal_ppa()` — checks `launchpad::ppa_exists()`; when missing, prints the
+  configuration steps (all processors incl. riscv64, `Security` pocket dependencies,
+  `ppa:rust-toolchain/staging` + stage0 seed PPA dependencies) and creates the PPA via
+  `ppa::create_ppa()` gated by `confirm_sink`; then waits for the user to apply the
+  Launchpad configuration before the first upload.
+- `upload_to_personal_ppa()` — strips any existing `~ppaN`, computes the next free
+  `~ppaN` from `launchpad::ppa_source_versions()` (any publication status) plus the
+  numbers used earlier in this run, adds the temporary changelog entry
+  (`ppa::add_ppa_changelog_entry`), cleans artifacts, builds the source package
+  (`build::run_dpkg_buildpackage_source`), locates the `.changes` file via
+  `find_changes_file_for(parent_dir, "<pkg>_<version>~ppa<N>")`, and uploads with
+  `ppa::dput_to_ppa("<lpuser>/<ppa_name>", changes)` (honours `--dry-run` via
+  `confirm_sink`). The changelog is restored byte-for-byte afterwards — PPA-specific
+  changes are never committed.
 
 ### Phase 12 — Staging PPA Upload (Interactive)
 

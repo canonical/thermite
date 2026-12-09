@@ -557,10 +557,10 @@ start of each phase.
 | 6 | Provide orig-vendor tarball — reuse, download, or regenerate with `debian/rules vendor-tarball` | Interactive |
 | 7 | Disable autopkgtest self-build test in `debian/tests/control` | Automated |
 | 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA | Interactive |
-| 8 | Local build and bug fixing with `sbuild` (skippable) | Interactive |
+| 8 | Build validation — local `sbuild` build in a clean chroot, or build in the personal PPA instead (source upload with an auto-bumped `~ppaN` version, never committed); skippable | Interactive |
 | 9 | Build source package with `dpkg-buildpackage -S` (skippable if `.dsc` exists) | Interactive |
 | 10 | Lintian checks on the source package (skippable) | Interactive |
-| 11 | PPA build — upload to personal Launchpad PPA and verify all architectures | Interactive |
+| 11 | PPA build — ensure the personal PPA exists (created on demand), upload with an auto-bumped `~ppaN` version (offered as a skip when Phase 8 already built there), verify all architectures | Interactive |
 | 12 | Staging PPA upload — update changelog and upload to `ppa:rust-toolchain/staging` | Interactive |
 | 13 | Autopkgtests — trigger and verify via `ppa tests` on the staging PPA | Interactive |
 | 14 | Push branch to the Foundations rustc repository | Interactive |

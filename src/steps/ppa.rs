@@ -2,6 +2,7 @@ use std::path::Path;
 
 use crate::error::Result;
 use crate::shell::run_command;
+use crate::types::package_version::strip_ppa_suffix;
 
 /// Create a new PPA using `ppa-dev-tools`.
 ///
@@ -21,21 +22,80 @@ pub async fn create_ppa(name: &str) -> Result<String> {
 
 /// Add a temporary PPA changelog entry with the version suffixed by
 /// `~ppa<upload_number>`.
+///
+/// Any `~ppaN` suffix already present on `version_str` is stripped first, so
+/// re-uploads never stack suffixes (`~ppa1~ppa2`).
 pub async fn add_ppa_changelog_entry(
     repo_dir: &Path,
     version_str: &str,
     release: &str,
     upload_number: u32,
 ) -> Result<()> {
-    let ppa_version = format!("{version_str}~ppa{upload_number}");
+    let (base_version, _) = strip_ppa_suffix(version_str);
+    let ppa_version = format!("{base_version}~ppa{upload_number}");
     run_command(
         "dch",
-        &["-bv", &ppa_version, "--distribution", release, "PPA upload"],
+        &[
+            "-bv",
+            &ppa_version,
+            "--no-auto-nmu",
+            "--distribution",
+            release,
+            "PPA upload",
+        ],
         repo_dir,
         &[("VISUAL", "true"), ("EDITOR", "true")],
     )
     .await?;
     Ok(())
+}
+
+/// Compute the `~ppaN` upload number for the next upload of `base_version`.
+///
+/// `existing_versions` are the Debian versions ever uploaded to the target
+/// PPA (any publication status — Launchpad rejects reusing a version even
+/// after deletion). Only versions whose non-`~ppaN` part matches
+/// `base_version`'s constrain the number; uploads of other base versions
+/// (e.g. after a packaging fix) do not.
+///
+/// `local_max` is the highest `~ppaN` used for this base version earlier in
+/// the same thermite run; Launchpad may not have indexed such an upload yet,
+/// so it must still bump the counter.
+///
+/// Returns `1` when no prior upload exists, otherwise `max(existing, local) + 1`.
+pub fn next_ppa_upload_number(
+    base_version: &str,
+    existing_versions: &[String],
+    local_max: Option<u32>,
+) -> u32 {
+    let (base_clean, base_ppa) = strip_ppa_suffix(base_version);
+    let mut max = local_max.unwrap_or(0);
+    if let Some(n) = base_ppa {
+        max = max.max(n);
+    }
+    for version in existing_versions {
+        let (clean, ppa) = strip_ppa_suffix(version);
+        if clean == base_clean
+            && let Some(n) = ppa
+        {
+            max = max.max(n);
+        }
+    }
+    max + 1
+}
+
+/// Whether the unsuffixed `base_version` itself has already been uploaded to
+/// the PPA.
+///
+/// Uploading `~ppa1` afterwards still works (different version string), but
+/// `~ppa1` sorts *below* the plain version (`~` sorts before any character),
+/// so the PPA build is superseded by the final upload only in one direction.
+/// Callers use this to warn the user.
+pub fn base_version_already_in_ppa(base_version: &str, existing_versions: &[String]) -> bool {
+    let (base_clean, _) = strip_ppa_suffix(base_version);
+    existing_versions
+        .iter()
+        .any(|v| strip_ppa_suffix(v).0 == base_clean)
 }
 
 /// Upload a source package `.changes` file to a PPA using `dput`.
@@ -97,4 +157,109 @@ pub async fn get_staging_ppa_test_urls(pkg_name: &str, release: &str) -> Result<
         .map(|l| l.to_owned())
         .collect();
     Ok(urls)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BASE: &str = "1.92.0+dfsg~20.04-0ubuntu1~20.04.1";
+
+    #[test]
+    fn next_ppa_upload_number_starts_at_one() {
+        assert_eq!(next_ppa_upload_number(BASE, &[], None), 1);
+    }
+
+    #[test]
+    fn next_ppa_upload_number_bumps_past_ppa_versions() {
+        let existing = vec![format!("{BASE}~ppa1"), format!("{BASE}~ppa3")];
+        assert_eq!(next_ppa_upload_number(BASE, &existing, None), 4);
+    }
+
+    #[test]
+    fn next_ppa_upload_number_ignores_other_base_versions() {
+        // A ~ppaN upload of a different base version (e.g. after a packaging
+        // fix bumped the debian revision) does not constrain this base.
+        let existing = vec!["1.92.0+dfsg~20.04-0ubuntu1~20.04.2~ppa5".to_owned()];
+        assert_eq!(next_ppa_upload_number(BASE, &existing, None), 1);
+    }
+
+    #[test]
+    fn next_ppa_upload_number_strips_suffix_from_base() {
+        // A re-run whose changelog still carries ~ppa1 must not stack
+        // suffixes; the base is matched with ~ppaN stripped.
+        let existing = vec![format!("{BASE}~ppa2")];
+        assert_eq!(
+            next_ppa_upload_number(&format!("{BASE}~ppa1"), &existing, None),
+            3
+        );
+    }
+
+    #[test]
+    fn next_ppa_upload_number_respects_local_max() {
+        // An upload from earlier in this run may not be indexed by Launchpad
+        // yet, but it must still bump the counter.
+        assert_eq!(next_ppa_upload_number(BASE, &[], Some(3)), 4);
+        let existing = vec![format!("{BASE}~ppa1")];
+        assert_eq!(next_ppa_upload_number(BASE, &existing, Some(3)), 4);
+    }
+
+    #[test]
+    fn next_ppa_upload_number_takes_max_of_ppa_and_local() {
+        let existing = vec![format!("{BASE}~ppa2")];
+        assert_eq!(next_ppa_upload_number(BASE, &existing, Some(5)), 6);
+    }
+
+    #[test]
+    fn base_version_already_in_ppa_detects_exact_match() {
+        let existing = vec![BASE.to_owned(), format!("{BASE}~ppa1")];
+        assert!(base_version_already_in_ppa(BASE, &existing));
+        assert!(!base_version_already_in_ppa(
+            "1.92.0+dfsg~20.04-0ubuntu1~20.04.2",
+            &existing
+        ));
+    }
+
+    /// The `~ppaN` suffix must never stack: re-running with a changelog that
+    /// still carries `~ppa1` must produce `~ppa<N+1>`, not `~ppa1~ppa2`.
+    /// Runs real `dch`, skipped when devscripts is not installed.
+    #[tokio::test]
+    async fn add_ppa_changelog_entry_strips_existing_suffix() {
+        if crate::shell::which("dch").is_err() {
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "thermite-ppa-changelog-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("debian")).unwrap();
+        std::fs::write(
+            dir.join("debian/changelog"),
+            format!(
+                "rustc-1.92 ({BASE}~ppa1) jammy; urgency=medium\n\n\
+                 \x20 * Backport to jammy\n\n\
+                 \x20 -- Test User <test@example.com>  Mon, 01 Jan 2026 00:00:00 +0000\n"
+            ),
+        )
+        .unwrap();
+
+        add_ppa_changelog_entry(&dir, &format!("{BASE}~ppa1"), "jammy", 2)
+            .await
+            .unwrap();
+
+        let content = std::fs::read_to_string(dir.join("debian/changelog")).unwrap();
+        let first_line = content.lines().next().unwrap();
+        assert!(
+            first_line.contains(&format!("{BASE}~ppa2")),
+            "top entry must carry the bumped ~ppa2 suffix: {first_line}"
+        );
+        assert!(
+            !content.contains("~ppa1~ppa2"),
+            "suffixes must never stack: {first_line}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
