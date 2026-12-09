@@ -98,10 +98,21 @@ pub async fn copy_tree(repo_dir: &Path, seed_repo: &Path) -> Result<()> {
 /// Hard-link `from` to `to`, falling back to a full copy when the files live
 /// on different filesystems.
 ///
+/// Any existing destination is removed first: `hard_link` fails with `EEXIST`
+/// when `to` exists, and `fs::copy` onto a destination that is hardlinked to
+/// `from` itself truncates the shared inode — a self-copy through the link
+/// that leaves both names empty (this is how a seed-build re-run zeroed the
+/// ordinary orig tarballs).
+///
 /// # Errors
 ///
-/// Returns any I/O error raised by the link or copy.
+/// Returns any I/O error raised by the remove, link or copy.
 pub fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::remove_file(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(()) => {}
+    }
     if std::fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
@@ -733,6 +744,48 @@ mod tests {
         assert!(
             !dst.join("stale").exists(),
             "stale destination content must be replaced"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn link_or_copy_replaces_existing_destination_without_corrupting_source() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-link-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("rustc_1.97.orig.tar.xz");
+        let dst = tmp.join("rustc_1.97~stage0.orig.tar.xz");
+        std::fs::write(&src, b"tarball bytes").unwrap();
+
+        // First run: fresh link.
+        link_or_copy(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().ino(),
+            std::fs::metadata(&src).unwrap().ino(),
+            "a fresh destination must be hard-linked"
+        );
+
+        // Re-run with the destination already present and hardlinked to the
+        // source: the old implementation fell back to fs::copy, truncated the
+        // shared inode, and left both files empty.
+        link_or_copy(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read(&src).unwrap(),
+            b"tarball bytes",
+            "the source tarball must survive a re-link"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"tarball bytes",
+            "the destination must survive a re-link"
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
