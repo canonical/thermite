@@ -235,14 +235,73 @@ Same decision gate for `rustc-<X.Y>_<X.Y.Z>+dfsg~<series>.orig-vendor.tar.xz`:
 Rationale: the self-build test is resource-intensive and likely to time out on the
 autopkgtest infrastructure, especially for backports that vendor LLVM.
 
+### Phase 7.5 — Stage0 Bootstrap Seed Build (Interactive, only with `--stage0`)
+
+Run only when the `--stage0` flag is set: the target release has no packaged
+`rustc-(N-1)` at all, so the bootstrapping chain has no starting point. Implements
+the two-build procedure from the backport runbook Appendix D ("Using an upstream
+stage0 bootstrap toolchain"). All seed edits happen in a throwaway copy of the
+source tree (`<parent>/rustc-<X.Y>-stage0-seed/`); the branch is never touched.
+
+Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / abort.
+
+0. `stage0::verify_seed_prerequisites(repo_dir)` — fail fast, before any
+   expensive work, when `debian/control` no longer carries the
+   `<!pkg.rustc.dlstage0>` build-dependencies or `debian/rules` no longer has
+   the `$(error No suitable Rust toolchain found ...)` abort: the seed build
+   would fail on the Launchpad builder. Absence of the `dh-cargo`
+   build-dependency or the `dh-cargo-vendored-sources` call is only noted
+   (the Gate C fix may already have removed them).
+1. Copy the prepared working tree with `stage0::copy_tree()` (excludes `.git`,
+   `.pc`, leftover `stage0/`).
+2. `prompt_input` for the seed PPA upload number (default 1) and rewrite the seed
+   tree's top changelog entry to the `~stage0` version via
+   `changelog::set_changelog_version()`:
+   `<X.Y.Z>+dfsg~<series>[.<bp_repack>]~stage0-0ubuntu<N>~<series>.<bp_rev>~ppa<K>`
+   (derived with `stage0::stage0_version()`, which inserts `~stage0` via
+   `RustcPackageVersion::set_stage0`).
+3. `stage0::place_base_tarballs()` — hard-link (or copy) the ordinary orig and
+   orig-vendor tarballs into the seed parent under the stage0 upstream-version
+   filenames; contents are identical, only the names change.
+4. `vendor::rustup_install_toolchain(rust_ver)` — the stage0 rule uses the local
+   toolchain's `rustfmt`/`cargo`, which must match the packaged version.
+5. `stage0::generate_stage0_tarball()` — run
+   `RUST_BOOTSTRAP_DIR=<toolchain> debian/rules source_orig-stage0` in the seed
+   tree (downloads pre-built compilers for all supported architectures, slow),
+   then rename `rustc_<upstream>.orig-stage0.tar.xz` to
+   `rustc-<X.Y>_<upstream~stage0>.orig-stage0.tar.xz`.
+6. `stage0::apply_seed_edits()` — comment out in the seed tree only:
+   - `debian/control`: the `dh-cargo` build-dependency and the
+     `cargo-<X.Y_old> | cargo-<X.Y>` / `rustc-<X.Y_old> | rustc-<X.Y>`
+     `<!pkg.rustc.dlstage0>` build-dependencies (§ D.3);
+   - `debian/rules`: the `$(error No suitable Rust toolchain found ...)` abort and
+     the `dh-cargo-vendored-sources` validation call (§ D.4).
+   Zero matches are not an error (the Gate C fix may already have removed them).
+   The architecture-restricted variant of § D.3 is not automated.
+7. `quilt_pop_all` + `clean_build_artifacts` + `run_dpkg_buildpackage_source` in
+   the seed tree; locate the seed `.changes` with `find_changes_file_for()`.
+8. Create the seed PPA `rustc-<X.Y>-<release>-stage0` (`ppa::create_ppa`) and
+   upload (`ppa::dput_to_ppa`); both honour `--dry-run`.
+9. Info-box: the stage0 tarball is large (slow upload/build); the user must
+   confirm on Launchpad that BOTH `rustc-<X.Y>` and `cargo-<X.Y>` are published
+   for the release on every architecture before continuing.
+
+Downstream effects of `--stage0`:
+
+- Phase 8 passes the seed PPA to sbuild as an additional `--extra-repository`.
+- Phase 11 instructs adding the seed PPA as an explicit PPA dependency of the
+  personal PPA (it provides the bootstrap compiler).
+- Phase 12 requires explicit confirmation of the staging handoff: the staging PPA
+  rebuilds the source and must resolve a bootstrap compiler another way. The
+  seed source package must never be uploaded to staging or the Archive.
+
 ### Phase 8 — Local Build and Bug Fixing (Interactive)
 
 Loop:
 1. `build::quilt_pop_all(repo_dir)` then `build::clean_build_artifacts(parent_dir, repo_dir)`
-2. `build::run_sbuild(repo_dir, release, extra_args)` with
-   `--extra-repository=deb [trusted=yes] http://ppa.launchpad.net/rust-toolchain/staging/ubuntu/ <release> main`
-   so the bootstrap compiler (`rustc-<X.Y>_old`, `cargo-<X.Y>_old`) resolves from the
-   staging PPA:
+2. `build::run_sbuild(repo_dir, release, extra_args)` with one `--extra-repository` per
+   bootstrap source — `ppa:rust-toolchain/staging`, plus the stage0 seed PPA when the
+   run used `--stage0` (see Phase 7.5) — so the bootstrap compiler resolves:
    - `SbuildResult::Success` → break
    - `SbuildResult::Failure` → print info-box with build log path and common fix guidance;
      `prompt_continue`; loop.
@@ -270,19 +329,25 @@ cmake, OpenSSL) with brief fix instructions and a link to the full backporting g
 - Optionally create the PPA via `ppa::create_ppa()`.
 - `ppa::add_ppa_changelog_entry(repo_dir, new_version, release, 1)` — adds `~ppa1`.
 - `build::run_dpkg_buildpackage_source(repo_dir)`.
-- `find_changes_file(parent_dir)` → `ppa::dput_to_ppa("<lpuser>/<ppa_name>", changes)`.
+- `find_changes_file_for(parent_dir, "<pkg>_<version>~ppa<N>")` → `ppa::dput_to_ppa("<lpuser>/<ppa_name>", changes)`.
 - `git::restore_file(repo_dir, debian/changelog)` — reverts the `~ppa1` entry.
 - Print PPA URL and `prompt_continue`.
 
 ### Phase 12 — Staging PPA Upload (Interactive)
 
+- When the run used `--stage0` (Phase 7.5), first confirm the staging handoff: the
+  staging PPA must be able to resolve a bootstrap compiler for this release on its
+  own (e.g. a staging PPA dependency on the seed PPA). The `~stage0` seed source
+  package must never be uploaded to staging.
 - Print info-box explaining what the changelog description should contain (list of
   backporting changes made).
 - `prompt_continue` then `run_interactive_command("dch", ["-r", "--no-auto-nmu"])` — open
   the user's configured editor with `dch -r` to finalize the changelog entry.
 - Clean artifacts, then `build::run_dpkg_buildpackage_source(repo_dir)`.
-- `find_changes_file(parent_dir)` → `ppa::dput_to_ppa("rust-toolchain/staging", changes)`
-  (honours `--dry-run` via `confirm_sink`).
+- Re-read the version from `debian/changelog` (the user may have edited it in the
+  `dch -r` editor) and `find_changes_file_for(parent_dir, "<pkg>_<changelog_version>")`
+  → `ppa::dput_to_ppa("rust-toolchain/staging", changes)` (honours `--dry-run` via
+  `confirm_sink`).
 - Print staging PPA build-monitoring URL and confirm the build completed on all
   architectures before continuing.
 

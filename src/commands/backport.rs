@@ -4,11 +4,14 @@ use tracing::info;
 
 use crate::error::{Result, ThermiteError};
 use crate::shell;
-use crate::steps::{build, changelog, compat, git, lintian, ppa, tarball_fetch, uscan, vendor};
+use crate::steps::{
+    build, changelog, compat, git, lintian, ppa, stage0, tarball_fetch, uscan, vendor,
+};
 use crate::types::params::BackportParams;
+use crate::types::versions::RustVersion;
 use crate::ui::{
-    confirm_sink, print_info_box, print_phase_header, print_tool_checks, prompt_input,
-    prompt_select,
+    confirm_sink, print_info_box, print_phase_banner, print_phase_header, print_tool_checks,
+    prompt_input, prompt_select,
 };
 
 /// Required external tools for the backport workflow.
@@ -1206,28 +1209,116 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
         }
     }
 
+    // ── Phase 7.5: Stage0 Bootstrap Seed Build (--stage0 only) ───────────────
+    //
+    // When no packaged rustc-(N-1) exists for the target release, the
+    // bootstrapping chain has no starting point. The seed build packages this
+    // same source with the upstream pre-built stage0 binaries bundled, uploads
+    // it to a dedicated personal PPA, and lets the real build (Phase 8
+    // onwards) bootstrap from the seed's rustc-N / cargo-N binaries.
+    // Implemented per the backport runbook Appendix D. All seed edits happen
+    // in a throwaway copy of the tree; the branch is never touched.
+    let mut stage0_seed_ppa: Option<String> = None;
+    if params.stage0 {
+        let seed_ppa_name = format!("{ppa_name}-stage0");
+        let seed_ppa_ref = format!("{lpuser}/{seed_ppa_name}");
+        print_phase_banner("Phase 7.5: Stage0 Bootstrap Seed Build");
+        print_info_box(
+            "Stage0 bootstrap — two-build procedure",
+            &[
+                "The target release has no packaged Rust toolchain to bootstrap from, so the",
+                "bootstrapping chain has no starting point. The upstream Rust project provides",
+                "pre-built stage0 compilers for exactly this case (runbook Appendix D):",
+                "",
+                "  1. SEED BUILD — this package is built once with the upstream stage0 binaries",
+                "     bundled as an orig-stage0 tarball (version marked ~stage0) and uploaded to",
+                &format!("     a dedicated personal PPA: {seed_ppa_ref}"),
+                "  2. REAL BUILD — the ordinary workflow continues from Phase 8, with the seed",
+                "     PPA supplying the rustc/cargo bootstrap compiler.",
+                "",
+                "The seed build lives only in the personal PPA: it must NEVER be uploaded to",
+                "the staging PPA or the Archive (it contains pre-built binaries).",
+                "",
+                &format!("Documentation: {DOCS_BASE}#using-an-upstream-stage0-bootstrap-toolchain"),
+            ],
+        );
+        match prompt_select(
+            "How would you like to proceed?",
+            &[
+                "Prepare and upload the stage0 seed build",
+                "Skip — the seed PPA already has a published build (resume)",
+                "Abort",
+            ],
+            0,
+        ) {
+            0 => {
+                stage0_seed_ppa = match run_stage0_seed_build(
+                    params,
+                    repo_dir,
+                    &parent_dir,
+                    rust_ver,
+                    release,
+                    &new_version,
+                )
+                .await?
+                {
+                    Some(ppa_ref) => Some(ppa_ref),
+                    None => {
+                        println!("Aborted.");
+                        return Ok(());
+                    }
+                };
+            }
+            1 => {
+                stage0_seed_ppa = Some(seed_ppa_ref.clone());
+                println!("  Continuing with existing seed PPA: {seed_ppa_ref}");
+            }
+            _ => {
+                println!("Aborted.");
+                return Ok(());
+            }
+        }
+    }
+
     // ── Phase 8: Local Build and Bug Fixing ──────────────────────────────────
     print_phase_header(8, "Local Build and Bug Fixing");
     print_phase_explanation(8);
 
-    print_info_box(
-        "About to run sbuild",
-        &[
-            "The local build may fail if the target Ubuntu release has older versions of certain dependencies. Use the Phase 4 compatibility guidance to diagnose failures.",
-            "",
-            "Consult the backporting guide for detailed diagnostics:",
-            "  https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/",
-            "",
-            "sbuild will use ppa:rust-toolchain/staging as an extra repository so the bootstrap compiler is available.",
-        ],
-    );
+    // The bootstrap compiler comes from the staging PPA, or additionally from
+    // the stage0 seed PPA when this backport used --stage0 (no packaged
+    // rustc-(N-1) exists for the target release).
+    let mut extra_repositories = vec![staging_ppa_extra_repository(release)];
+    if let Some(seed_ppa) = &stage0_seed_ppa {
+        extra_repositories.push(ppa_extra_repository(seed_ppa, release));
+    }
+
+    let mut sbuild_box: Vec<String> = vec![
+        "The local build may fail if the target Ubuntu release has older versions of certain dependencies. Use the Phase 4 compatibility guidance to diagnose failures.".to_owned(),
+        String::new(),
+        "Consult the backporting guide for detailed diagnostics:".to_owned(),
+        "  https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/".to_owned(),
+        String::new(),
+    ];
+    if let Some(seed_ppa) = &stage0_seed_ppa {
+        sbuild_box.push(
+            format!("sbuild will use ppa:rust-toolchain/staging and the stage0 seed PPA ppa:{seed_ppa} as extra repositories so the bootstrap compiler is available."),
+        );
+    } else {
+        sbuild_box.push(
+            "sbuild will use ppa:rust-toolchain/staging as an extra repository so the bootstrap compiler is available.".to_owned(),
+        );
+    }
+    let sbuild_box_refs: Vec<&str> = sbuild_box.iter().map(|s| s.as_str()).collect();
+    print_info_box("About to run sbuild", &sbuild_box_refs);
     match prompt_select(
         "Ready to start the local build?",
         &["Start build", "Skip — already built locally", "Abort"],
         0,
     ) {
         0 => {
-            if !run_interactive_local_build(repo_dir, &parent_dir, release).await? {
+            if !run_interactive_local_build(repo_dir, &parent_dir, release, &extra_repositories)
+                .await?
+            {
                 println!("Aborted.");
                 return Ok(());
             }
@@ -1378,20 +1469,24 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     print_phase_header(11, "PPA Build");
     print_phase_explanation(11);
 
-    print_info_box(
-        "Personal PPA build",
-        &[
-            "Before uploading to the staging PPA, build in a personal PPA first to confirm the package builds cleanly in the Launchpad build environment.",
-            "",
-            &format!("Suggested PPA name: {ppa_name}"),
-            "",
-            "After PPA creation, configure it:",
-            "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).",
-            "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.",
-            "     (Backports target the security pocket, not proposed.)",
-            "  3. If bootstrapping from staging PPA, add ppa:rust-toolchain/staging as an explicit PPA dependency.",
-        ],
-    );
+    let mut ppa_box: Vec<String> = vec![
+        "Before uploading to the staging PPA, build in a personal PPA first to confirm the package builds cleanly in the Launchpad build environment.".to_owned(),
+        String::new(),
+        format!("Suggested PPA name: {ppa_name}"),
+        String::new(),
+        "After PPA creation, configure it:".to_owned(),
+        "  1. Change Details → Processors: enable ALL architectures (incl. riscv64).".to_owned(),
+        "  2. Edit PPA Dependencies → Ubuntu dependencies: set to 'Security'.".to_owned(),
+        "     (Backports target the security pocket, not proposed.)".to_owned(),
+        "  3. If bootstrapping from staging PPA, add ppa:rust-toolchain/staging as an explicit PPA dependency.".to_owned(),
+    ];
+    if let Some(seed_ppa) = &stage0_seed_ppa {
+        ppa_box.push(
+            format!("  4. This backport was stage0-bootstrapped: add ppa:{seed_ppa} as an explicit PPA dependency — it provides the rustc-{rust_short}/cargo-{rust_short} binaries this build bootstraps from."),
+        );
+    }
+    let ppa_box_refs: Vec<&str> = ppa_box.iter().map(|s| s.as_str()).collect();
+    print_info_box("Personal PPA build", &ppa_box_refs);
 
     if confirm_sink(
         params.dry_run,
@@ -1417,7 +1512,8 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     ppa::add_ppa_changelog_entry(repo_dir, &new_version, release, ppa_n).await?;
     build::run_dpkg_buildpackage_source(repo_dir).await?;
 
-    let changes_file = find_changes_file(&parent_dir)?;
+    let changes_file =
+        find_changes_file_for(&parent_dir, &format!("{pkg_name}_{new_version}~ppa{ppa_n}"))?;
     let ppa_ref = format!("{lpuser}/{ppa_name}");
     let changes_name = changes_file
         .file_name()
@@ -1464,11 +1560,48 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     print_phase_header(12, "Staging PPA Upload");
     print_phase_explanation(12);
 
+    // Stage0 handoff: the staging PPA rebuilds this source package and needs
+    // a bootstrap compiler the staging PPA can resolve. This is a human
+    // coordination step — the seed PPA holds the binaries, but arranging the
+    // dependency is the team's call.
+    if let Some(seed_ppa) = &stage0_seed_ppa {
+        print_info_box(
+            "Stage0 bootstrap — staging handoff",
+            &[
+                &format!(
+                    "  The stage0 seed PPA ppa:{seed_ppa} provided the bootstrap compiler for the personal PPA build."
+                ),
+                "",
+                "The staging PPA builds this source package again and must be able to resolve",
+                &format!("a bootstrap compiler for {release} on every architecture."),
+                "",
+                "Before uploading, confirm the arrangement with the team, for example:",
+                &format!(
+                    "  - add ppa:{seed_ppa} as a ppa:rust-toolchain/staging PPA dependency, or"
+                ),
+                "  - a maintainer makes the bootstrap compiler available in staging directly, or",
+                "  - staging already resolves a bootstrap compiler another way.",
+                "",
+                "NEVER upload the ~stage0 seed source package to staging: it bundles",
+                "pre-built upstream binaries, which the Archive does not permit.",
+            ],
+        );
+        if prompt_select(
+            "Staging bootstrap compiler arrangement confirmed?",
+            &["Arrangement in place — continue", "Abort"],
+            0,
+        ) != 0
+        {
+            println!("Aborted.");
+            return Ok(());
+        }
+    }
+
     print_info_box(
         "Prepare the final changelog entry",
         &[
             "Edit the top changelog entry to:",
-            "  1. Remove the ~ppa<N> suffix from the version string (already done by the git restore above — verify the version looks correct).",
+            "  1. Remove the ~ppa<N> suffix from the version string (already done by the git restore above — verify the version looks correct; the staging upload uses the version as saved here).",
             "  2. Replace the placeholder description with a complete list of every change made during this backport, for example:",
             "",
             "       * Backport Rust X.Y to <release>",
@@ -1501,7 +1634,11 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
 
     build::run_dpkg_buildpackage_source(repo_dir).await?;
 
-    let staging_changes = find_changes_file(&parent_dir)?;
+    // The staging upload must match what the changelog actually says: the
+    // user may have edited the version string in the dch -r editor above.
+    let staging_version = changelog::read_current_version(&changelog_path)?;
+    let staging_changes =
+        find_changes_file_for(&parent_dir, &format!("{pkg_name}_{staging_version}"))?;
     let staging_name = staging_changes
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1631,6 +1768,15 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
 
 // ── interactive helper loops ──────────────────────────────────────────────────
 
+/// Build the `--extra-repository` argument for a Launchpad PPA.
+///
+/// `ppa_ref` is the `user/name` PPA path (e.g. `rust-toolchain/staging`).
+fn ppa_extra_repository(ppa_ref: &str, release: &str) -> String {
+    format!(
+        "--extra-repository=deb [trusted=yes] http://ppa.launchpad.net/{ppa_ref}/ubuntu/ {release} main"
+    )
+}
+
 /// Build the `--extra-repository` argument for `ppa:rust-toolchain/staging`.
 ///
 /// The staging PPA provides the bootstrap compiler (`rustc-X.Y_old`,
@@ -1640,12 +1786,200 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
 ///
 /// Format matches the official backport-rust documentation.
 fn staging_ppa_extra_repository(release: &str) -> String {
-    format!(
-        "--extra-repository=deb [trusted=yes] http://ppa.launchpad.net/rust-toolchain/staging/ubuntu/ {release} main"
+    ppa_extra_repository("rust-toolchain/staging", release)
+}
+
+/// Run the stage0 bootstrap seed build (runbook Appendix D).
+///
+/// Prepares a throwaway copy of the prepared source tree, retags its top
+/// changelog entry with the `~stage0` version, places the ordinary
+/// orig/orig-vendor tarballs under the stage0 upstream-version filenames,
+/// bundles the upstream pre-built stage0 binaries via
+/// `debian/rules source_orig-stage0`, applies the temporary
+/// `debian/control`/`debian/rules` edits, builds the seed source package and
+/// uploads it to a dedicated personal PPA. Returns `Some` with the seed PPA
+/// reference (`user/name`), or `None` when the user aborts.
+///
+/// The seed PPA is named `<suggested PPA>-stage0` (e.g.
+/// `rustc-1.92-jammy-stage0`) so the two builds remain distinguishable on
+/// Launchpad.
+async fn run_stage0_seed_build(
+    params: &BackportParams,
+    repo_dir: &Path,
+    parent_dir: &Path,
+    rust_ver: &RustVersion,
+    release: &str,
+    new_version: &str,
+) -> Result<Option<String>> {
+    // Fail fast when the packaging no longer contains the lines the seed
+    // build relies on — before the multi-gigabyte tree copy and the stage0
+    // tarball download.
+    stage0::verify_seed_prerequisites(repo_dir)?;
+
+    let lpuser = &params.lpuser;
+    let rust_short = rust_ver.short().to_string();
+    let seed_ppa_name = format!("rustc-{rust_short}-{release}-stage0");
+    let seed_ppa_ref = format!("{lpuser}/{seed_ppa_name}");
+    let stage0_ver = stage0::stage0_version(new_version)?;
+    let seed_parent = parent_dir.join(format!("rustc-{rust_short}-stage0-seed"));
+    let seed_repo_name = repo_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "rustc".to_owned());
+    let seed_repo = seed_parent.join(&seed_repo_name);
+
+    println!("  Seed version : {stage0_ver}");
+    println!("  Seed tree    : {}", seed_repo.display());
+    println!("  The prepared source tree is copied (can be several GB) — this takes a moment.");
+    std::fs::create_dir_all(&seed_parent)?;
+    info!("copying prepared source tree to {}", seed_repo.display());
+    stage0::copy_tree(repo_dir, &seed_repo).await?;
+
+    // Re-uploads get a fresh ~ppaN suffix, like the ordinary PPA build in
+    // Phase 11. The suffix does not change the expected orig tarball names
+    // (they are derived from the upstream component only).
+    let seed_n_str = prompt_input("Seed PPA upload number? [1]");
+    let seed_n: u32 = seed_n_str.parse().unwrap_or(1);
+    let seed_version = format!("{stage0_ver}~ppa{seed_n}");
+    changelog::set_changelog_version(&seed_repo.join("debian/changelog"), &seed_version)?;
+    println!("  Seed changelog version: {seed_version}");
+
+    stage0::place_base_tarballs(
+        parent_dir,
+        &seed_parent,
+        &rust_short,
+        new_version,
+        &stage0_ver,
     )
+    .await?;
+
+    // The stage0 rule uses the local toolchain's rustfmt and cargo; it must
+    // match the version being packaged.
+    info!("installing Rust toolchain {rust_ver} for the stage0 rule");
+    let rust_bootstrap_dir = vendor::rustup_install_toolchain(rust_ver).await?;
+    let stage0_tarball =
+        stage0::generate_stage0_tarball(&seed_repo, &rust_bootstrap_dir, &rust_short, &stage0_ver)
+            .await?;
+    println!("  Stage0 tarball: {}", stage0_tarball.display());
+
+    stage0::apply_seed_edits(&seed_repo).await?;
+
+    build::quilt_pop_all(&seed_repo).await?;
+    build::clean_build_artifacts(&seed_parent, &seed_repo).await?;
+    info!("building stage0 seed source package");
+    build::run_dpkg_buildpackage_source(&seed_repo).await?;
+
+    let seed_changes =
+        find_changes_file_for(&seed_parent, &format!("rustc-{rust_short}_{seed_version}"))?;
+    let seed_changes_name = seed_changes
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+
+    if confirm_sink(
+        params.dry_run,
+        "Create stage0 seed PPA",
+        &[&format!(" PPA: {seed_ppa_ref}")],
+    ) {
+        let ppa_url = ppa::create_ppa(&seed_ppa_name).await?;
+        if !ppa_url.is_empty() {
+            println!("  PPA created: {ppa_url}");
+        }
+    }
+    if confirm_sink(
+        params.dry_run,
+        "Upload stage0 seed source package",
+        &[
+            &format!("  PPA    : {seed_ppa_ref}"),
+            &format!("  Package: {seed_changes_name}"),
+        ],
+    ) {
+        ppa::dput_to_ppa(&seed_ppa_ref, &seed_changes).await?;
+        println!("  Uploaded stage0 seed to {seed_ppa_ref}.");
+    }
+
+    print_info_box(
+        "Monitor the stage0 seed PPA build",
+        &[
+            &format!("  https://launchpad.net/~{lpuser}/+archive/ubuntu/{seed_ppa_name}/+builds"),
+            "",
+            "The stage0 tarball is large — expect upload and build times significantly",
+            "longer than a normal build.",
+            "",
+            "Before continuing, confirm on the PPA page that BOTH binary packages",
+            &format!("  rustc-{rust_short} and cargo-{rust_short}"),
+            &format!("are published for {release} on every architecture."),
+            "",
+            "Also configure the seed PPA like any personal PPA:",
+            "  1. Processors: enable ALL architectures (incl. riscv64).",
+            "  2. PPA Dependencies → Ubuntu dependencies: 'Security'.",
+            "",
+            "Disk usage: the seed tree and its tarballs stay on disk —",
+            &format!("  {}", seed_parent.display()),
+            "The tree is reused for seed re-uploads; delete it and the tarballs",
+            "once the backport is complete.",
+        ],
+    );
+    if prompt_select(
+        "Confirm stage0 seed build status.",
+        &[
+            "rustc and cargo published on all architectures — continue",
+            "Abort",
+        ],
+        0,
+    ) != 0
+    {
+        println!("Aborted.");
+        return Ok(None);
+    }
+    Ok(Some(seed_ppa_ref))
+}
+
+/// Find the `.changes` file for a specific source package version.
+///
+/// Prefers the exact `<package>_<version>_source.changes` name produced by
+/// `dpkg-buildpackage -S`; falls back to the newest `.changes` file whose name
+/// starts with `<package>_<version>`. Selecting by version matters when
+/// several related source packages (e.g. a stage0 seed and the real build)
+/// could share a directory.
+fn find_changes_file_for(parent_dir: &Path, pkg_version_prefix: &str) -> Result<PathBuf> {
+    let exact = parent_dir.join(format!("{pkg_version_prefix}_source.changes"));
+    if exact.exists() {
+        return Ok(exact);
+    }
+    let mut entries: Vec<_> = std::fs::read_dir(parent_dir)?
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            name.starts_with(pkg_version_prefix) && name.ends_with(".changes")
+        })
+        .collect();
+
+    // Sort newest-first by modification time.
+    entries.sort_by(|a, b| {
+        let mt_a = a.metadata().and_then(|m| m.modified()).ok();
+        let mt_b = b.metadata().and_then(|m| m.modified()).ok();
+        mt_b.cmp(&mt_a)
+    });
+
+    entries.into_iter().next().map(|e| e.path()).ok_or_else(|| {
+        crate::error::ThermiteError::CommandFailed {
+            cmd: "dpkg-buildpackage".to_owned(),
+            code: 0,
+            stdout: String::new(),
+            stderr: format!(
+                "no .changes file for '{pkg_version_prefix}' found in {}",
+                parent_dir.display()
+            ),
+        }
+    })
 }
 
 /// Interactive local build loop using sbuild.
+///
+/// `extra_repositories` are passed to sbuild as `--extra-repository` args so
+/// the bootstrap compiler can be resolved (staging PPA, plus the stage0 seed
+/// PPA when this backport used `--stage0`).
 ///
 /// Returns `Ok(true)` when the build succeeds, `Ok(false)` when the user
 /// chooses to abort from the retry prompt.
@@ -1653,11 +1987,9 @@ async fn run_interactive_local_build(
     repo_dir: &Path,
     parent_dir: &Path,
     release: &str,
+    extra_repositories: &[String],
 ) -> Result<bool> {
-    // Always include the staging PPA so sbuild can resolve the bootstrap
-    // compiler (rustc-X.Y_old / cargo-X.Y_old) when it is not yet in the
-    // target release's archive.
-    let extra_args = vec![staging_ppa_extra_repository(release)];
+    let extra_args: Vec<String> = extra_repositories.to_vec();
     loop {
         // M3: quilt pop -a before cleaning to avoid leaving modified source
         // files without quilt tracking them.
@@ -1719,7 +2051,7 @@ async fn run_interactive_local_build(
                         "",
                         "For rustdoc-ui test failures (make < 4.4 jobserver warnings), proceed to PPA build — Launchpad builders do not trigger them.",
                         "",
-                        "The staging PPA is already included via --extra-repository. If the bootstrap compiler is still not found, verify that rustc-X.Y exists in ppa:rust-toolchain/staging for this release.",
+                        "The extra repositories are already included via --extra-repository. If the bootstrap compiler is still not found, verify that the bootstrap rustc/cargo binaries are published there for this release.",
                     ],
                 );
                 if !failures.is_empty() {
@@ -1751,30 +2083,6 @@ async fn run_interactive_local_build(
 
 // ── small helpers ─────────────────────────────────────────────────────────────
 
-/// Find the newest `.changes` file in `parent_dir`.
-fn find_changes_file(parent_dir: &Path) -> Result<PathBuf> {
-    let mut entries: Vec<_> = std::fs::read_dir(parent_dir)?
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".changes"))
-        .collect();
-
-    // Sort newest-first by modification time.
-    entries.sort_by(|a, b| {
-        let mt_a = a.metadata().and_then(|m| m.modified()).ok();
-        let mt_b = b.metadata().and_then(|m| m.modified()).ok();
-        mt_b.cmp(&mt_a)
-    });
-
-    entries.into_iter().next().map(|e| e.path()).ok_or_else(|| {
-        crate::error::ThermiteError::CommandFailed {
-            cmd: "dpkg-buildpackage".to_owned(),
-            code: 0,
-            stdout: String::new(),
-            stderr: "no .changes file found in parent directory".to_owned(),
-        }
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1801,7 +2109,7 @@ mod tests {
     }
 
     #[test]
-    fn find_changes_file_returns_newest() {
+    fn find_changes_file_selects_by_version_prefix() {
         use std::fs;
         use std::time::Duration;
 
@@ -1814,19 +2122,74 @@ mod tests {
         ));
         fs::create_dir_all(&tmp).unwrap();
 
-        let old_path = tmp.join("rustc-1.84_amd64.changes");
-        let new_path = tmp.join("rustc-1.85_amd64.changes");
-        fs::write(&old_path, "old").unwrap();
+        let older = tmp.join("rustc-1.85_1.85.0+dfsg~22.04-0ubuntu1~22.04.1~ppa1_source.changes");
+        let newer = tmp.join("rustc-1.85_1.85.0+dfsg~22.04-0ubuntu1~22.04.1~ppa2_source.changes");
+        let other_pkg = tmp.join("rustc-1.84_1.84.0_source.changes");
+        fs::write(&older, "old").unwrap();
         std::thread::sleep(Duration::from_millis(20));
-        fs::write(&new_path, "new").unwrap();
+        fs::write(&newer, "new").unwrap();
+        fs::write(&other_pkg, "other").unwrap();
 
-        let result = find_changes_file(&tmp).unwrap();
+        let result =
+            find_changes_file_for(&tmp, "rustc-1.85_1.85.0+dfsg~22.04-0ubuntu1~22.04.1").unwrap();
         assert_eq!(
             result.file_name().unwrap(),
-            new_path.file_name().unwrap(),
-            "should pick the newest .changes file"
+            newer.file_name().unwrap(),
+            "should pick the newest .changes for the requested version prefix"
         );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_changes_file_prefers_exact_name() {
+        use std::fs;
+        use std::time::Duration;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-backport-changes-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+
+        let exact = tmp.join("rustc-1.85_1.0_source.changes");
+        let newer = tmp.join("rustc-1.85_1.0~ppa2_source.changes");
+        fs::write(&exact, "exact").unwrap();
+        std::thread::sleep(Duration::from_millis(20));
+        fs::write(&newer, "newer").unwrap();
+
+        let result = find_changes_file_for(&tmp, "rustc-1.85_1.0").unwrap();
+        assert_eq!(
+            result.file_name().unwrap(),
+            exact.file_name().unwrap(),
+            "the exact <pkg>_<version>_source.changes file must win over a newer match"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_changes_file_errors_for_unknown_prefix() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-backport-changes-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        assert!(find_changes_file_for(&tmp, "rustc-9.9_9.9.9").is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn ppa_extra_repository_format() {
+        let arg = ppa_extra_repository("jdoe/rustc-1.92-jammy-stage0", "jammy");
+        assert_eq!(
+            arg,
+            "--extra-repository=deb [trusted=yes] http://ppa.launchpad.net/jdoe/rustc-1.92-jammy-stage0/ubuntu/ jammy main"
+        );
     }
 
     #[test]

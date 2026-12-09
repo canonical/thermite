@@ -30,7 +30,16 @@ fn is_tui() -> bool {
 /// a screen reader would enumerate.  On non-TTY output the plain text title is
 /// printed instead.  Under the TUI the plain text goes into the log pane.
 pub fn print_phase_header(phase: u32, title: &str) {
-    let label = format!("  THERMITE \u{2014} Phase {phase}: {title}");
+    print_phase_banner(&format!("Phase {phase}: {title}"));
+}
+
+/// Print a phase header banner with a free-form label.
+///
+/// Same rendering as [`print_phase_header`], for phases that do not fit the
+/// integer numbering — e.g. the "Phase 7.5" stage0 bootstrap seed build
+/// inserted between existing phases without renumbering the workflow.
+pub fn print_phase_banner(title: &str) {
+    let label = format!("  THERMITE \u{2014} {title}");
     if is_tui() {
         shell::out_line("");
         shell::out_line(&label);

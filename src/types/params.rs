@@ -27,6 +27,12 @@ pub struct BackportParams {
     /// When `true`, skip all hard-to-revert operations (remote git push, PPA
     /// creation, dput uploads) and print what each would have done instead.
     pub dry_run: bool,
+    /// When `true`, run the stage0 bootstrap seed build (runbook Appendix D)
+    /// before the local build: build the package once with upstream pre-built
+    /// stage0 binaries in a dedicated personal PPA, then bootstrap the real
+    /// build from it. Used when `rustc-(N-1)` is not available for the target
+    /// release.
+    pub stage0: bool,
 }
 
 impl BackportParams {
@@ -88,7 +94,14 @@ impl BackportParams {
             git_remote: git_remote.to_owned(),
             lp_bug_number: lp_bug_number.map(|s| s.to_owned()),
             dry_run,
+            stage0: false,
         })
+    }
+
+    /// Set the stage0 bootstrap flag (builder style).
+    pub fn with_stage0(mut self, stage0: bool) -> Self {
+        self.stage0 = stage0;
+        self
     }
 }
 
@@ -218,6 +231,18 @@ mod backport_params_tests {
         )
         .unwrap();
         assert!(!p2.dry_run, "dry_run should be stored as false");
+    }
+
+    #[test]
+    fn stage0_flag_defaults_to_false_and_is_set_by_builder() {
+        let p = valid_backport();
+        assert!(!p.stage0, "stage0 should default to false");
+        let p = p.with_stage0(true);
+        assert!(p.stage0, "with_stage0(true) should set the flag");
+        assert!(
+            !p.with_stage0(false).stage0,
+            "with_stage0(false) should clear the flag"
+        );
     }
 
     #[test]
