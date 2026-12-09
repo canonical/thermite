@@ -1601,7 +1601,7 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
         "Prepare the final changelog entry",
         &[
             "Edit the top changelog entry to:",
-            "  1. Remove the ~ppa<N> suffix from the version string (already done by the git restore above — verify the version looks correct).",
+            "  1. Remove the ~ppa<N> suffix from the version string (already done by the git restore above — verify the version looks correct; the staging upload uses the version as saved here).",
             "  2. Replace the placeholder description with a complete list of every change made during this backport, for example:",
             "",
             "       * Backport Rust X.Y to <release>",
@@ -1634,7 +1634,11 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
 
     build::run_dpkg_buildpackage_source(repo_dir).await?;
 
-    let staging_changes = find_changes_file_for(&parent_dir, &format!("{pkg_name}_{new_version}"))?;
+    // The staging upload must match what the changelog actually says: the
+    // user may have edited the version string in the dch -r editor above.
+    let staging_version = changelog::read_current_version(&changelog_path)?;
+    let staging_changes =
+        find_changes_file_for(&parent_dir, &format!("{pkg_name}_{staging_version}"))?;
     let staging_name = staging_changes
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

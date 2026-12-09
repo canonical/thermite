@@ -344,8 +344,10 @@ cmake, OpenSSL) with brief fix instructions and a link to the full backporting g
 - `prompt_continue` then `run_interactive_command("dch", ["-r", "--no-auto-nmu"])` — open
   the user's configured editor with `dch -r` to finalize the changelog entry.
 - Clean artifacts, then `build::run_dpkg_buildpackage_source(repo_dir)`.
-- `find_changes_file_for(parent_dir, "<pkg>_<version>")` → `ppa::dput_to_ppa("rust-toolchain/staging", changes)`
-  (honours `--dry-run` via `confirm_sink`).
+- Re-read the version from `debian/changelog` (the user may have edited it in the
+  `dch -r` editor) and `find_changes_file_for(parent_dir, "<pkg>_<changelog_version>")`
+  → `ppa::dput_to_ppa("rust-toolchain/staging", changes)` (honours `--dry-run` via
+  `confirm_sink`).
 - Print staging PPA build-monitoring URL and confirm the build completed on all
   architectures before continuing.
 
