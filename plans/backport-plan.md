@@ -245,6 +245,13 @@ source tree (`<parent>/rustc-<X.Y>-stage0-seed/`); the branch is never touched.
 
 Decision gate: prepare-and-upload / skip (resume with an existing seed PPA) / abort.
 
+0. `stage0::verify_seed_prerequisites(repo_dir)` — fail fast, before any
+   expensive work, when `debian/control` no longer carries the
+   `<!pkg.rustc.dlstage0>` build-dependencies or `debian/rules` no longer has
+   the `$(error No suitable Rust toolchain found ...)` abort: the seed build
+   would fail on the Launchpad builder. Absence of the `dh-cargo`
+   build-dependency or the `dh-cargo-vendored-sources` call is only noted
+   (the Gate C fix may already have removed them).
 1. Copy the prepared working tree with `stage0::copy_tree()` (excludes `.git`,
    `.pc`, leftover `stage0/`).
 2. `prompt_input` for the seed PPA upload number (default 1) and rewrite the seed

@@ -1807,6 +1807,11 @@ async fn run_stage0_seed_build(
     release: &str,
     new_version: &str,
 ) -> Result<Option<String>> {
+    // Fail fast when the packaging no longer contains the lines the seed
+    // build relies on — before the multi-gigabyte tree copy and the stage0
+    // tarball download.
+    stage0::verify_seed_prerequisites(repo_dir)?;
+
     let lpuser = &params.lpuser;
     let rust_short = rust_ver.short().to_string();
     let seed_ppa_name = format!("rustc-{rust_short}-{release}-stage0");

@@ -215,6 +215,25 @@ fn find_newest(dir: &Path, suffix: &str, prefix: &str) -> Result<PathBuf> {
         })
 }
 
+/// Whether a `debian/control` line is the `dh-cargo` build-dependency that the
+/// stage0 seed build comments out (runbook § D.3).
+///
+/// `line` must be the *uncommented* text of the line.
+pub fn is_dh_cargo_line(line: &str) -> bool {
+    line.trim_start().starts_with("dh-cargo")
+}
+
+/// Whether a `debian/control` line is a `cargo-<old> | cargo-<new>` /
+/// `rustc-<old> | rustc-<new>` build-dependency carrying the
+/// `<!pkg.rustc.dlstage0>` build profile restriction (runbook § D.3).
+///
+/// `line` must be the *uncommented* text of the line.
+pub fn is_dlstage0_dep_line(line: &str) -> bool {
+    let trimmed = line.trim_start();
+    (trimmed.starts_with("cargo-") || trimmed.starts_with("rustc-"))
+        && trimmed.contains("<!pkg.rustc.dlstage0>")
+}
+
 /// Whether a `debian/control` line must be commented out for the stage0 seed
 /// build (see runbook § D.3): the `dh-cargo` build-dependency and the
 /// `cargo-<old> | cargo-<new>` / `rustc-<old> | rustc-<new>` build-dependency
@@ -222,12 +241,7 @@ fn find_newest(dir: &Path, suffix: &str, prefix: &str) -> Result<PathBuf> {
 ///
 /// `line` must be the *uncommented* text of the line.
 pub fn is_stage0_control_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    if trimmed.starts_with("dh-cargo") {
-        return true;
-    }
-    (trimmed.starts_with("cargo-") || trimmed.starts_with("rustc-"))
-        && trimmed.contains("<!pkg.rustc.dlstage0>")
+    is_dh_cargo_line(line) || is_dlstage0_dep_line(line)
 }
 
 /// Whether a `debian/rules` line must be commented out for the stage0 seed
@@ -301,6 +315,80 @@ fn rewrite_file(path: &Path, f: impl Fn(&str) -> (String, usize)) -> Result<usiz
     let (new_content, changed) = f(&content);
     std::fs::write(path, new_content)?;
     Ok(changed)
+}
+
+/// Verify that the seed edits in [`apply_seed_edits`] will have something to
+/// match in `repo_dir` before any expensive seed preparation runs.
+///
+/// The seed tree is a byte-identical copy of `repo_dir`, so checking the real
+/// tree up front fails fast — before the multi-gigabyte tree copy, the stage0
+/// tarball download and the PPA upload — when the packaging no longer contains
+/// the lines the seed build depends on:
+///
+/// - the `cargo-`/`rustc-` `<!pkg.rustc.dlstage0>` build-dependencies in
+///   `debian/control` (§ D.3). Left in place, the seed build fails on the
+///   Launchpad builder when it cannot resolve the bootstrapping compiler.
+/// - the `$(error No suitable Rust toolchain found ...)` abort in
+///   `debian/rules` (§ D.4). Left in place, `make` aborts at parse time on
+///   the builder.
+///
+/// The `dh-cargo` build-dependency and the `dh-cargo-vendored-sources`
+/// validation call are only *noted* when absent: the Gate C compatibility fix
+/// legitimately removes them.
+///
+/// # Errors
+///
+/// Returns [`ThermiteError::CommandFailed`] when a required line is missing.
+pub fn verify_seed_prerequisites(repo_dir: &Path) -> Result<()> {
+    let control_path = repo_dir.join("debian/control");
+    let control = std::fs::read_to_string(&control_path)?;
+    if !control.lines().any(is_dlstage0_dep_line) {
+        return Err(ThermiteError::CommandFailed {
+            cmd: "stage0 seed preflight".to_owned(),
+            code: 0,
+            stdout: String::new(),
+            stderr: format!(
+                "no cargo-/rustc- build-dependency carrying <!pkg.rustc.dlstage0>\n\
+                 found in {}\n\
+                 The seed build would fail on the Launchpad builder with the\n\
+                 bootstrapping compiler still required.\n\
+                 See the backport runbook, Appendix D.3.",
+                control_path.display()
+            ),
+        });
+    }
+
+    let rules_path = repo_dir.join("debian/rules");
+    let rules = std::fs::read_to_string(&rules_path)?;
+    if !rules.lines().any(is_stage0_rules_error_line) {
+        return Err(ThermiteError::CommandFailed {
+            cmd: "stage0 seed preflight".to_owned(),
+            code: 0,
+            stdout: String::new(),
+            stderr: format!(
+                "no '$(error No suitable Rust toolchain found ...)' abort found in\n\
+                 {}\n\
+                 The seed build would abort at make parse time on the Launchpad\n\
+                 builder.\n\
+                 See the backport runbook, Appendix D.4.",
+                rules_path.display()
+            ),
+        });
+    }
+
+    if !control.lines().any(is_dh_cargo_line) {
+        println!(
+            "  Note: no dh-cargo build-dependency in debian/control \
+             — already removed by the Gate C compatibility fix."
+        );
+    }
+    if !rules.lines().any(is_stage0_rules_vendor_line) {
+        println!(
+            "  Note: no dh-cargo-vendored-sources call in debian/rules \
+             — already removed by the Gate C compatibility fix."
+        );
+    }
+    Ok(())
 }
 
 /// Apply the stage0 seed edits to `debian/control` and `debian/rules` inside
@@ -410,6 +498,102 @@ mod tests {
         ));
         assert!(!is_stage0_rules_error_line("$(error something else)"));
         assert!(!is_stage0_rules_vendor_line("CARGO_BIN=other"));
+    }
+
+    const PREFLIGHT_CONTROL: &str = "Source: rustc-1.92\n\
+        Build-Depends: debhelper-compat (= 13),\n\
+        dh-cargo (>= 28ubuntu1~),\n\
+        cargo-1.91 | cargo-1.92 <!pkg.rustc.dlstage0>,\n\
+        rustc-1.91 | rustc-1.92 <!pkg.rustc.dlstage0>,\n\
+        dpkg-dev (>= 1.17.14),\n";
+
+    const PREFLIGHT_RULES: &str = "RUST_VERSION := 1.92.0\n\
+        CARGO_BIN=\"$(RUST_BOOTSTRAP_DIR)/bin/cargo\" CARGO_VENDOR_DIR=$(CURDIR)/vendor debian/dh-cargo-vendored-sources\n\
+        ifneq ($(RUST_BOOTSTRAP_DIR),)\n\
+        else\n\
+          $(error No suitable Rust toolchain found to bootstrap Rust $(RUST_VERSION))\n\
+        endif\n";
+
+    fn seed_preflight_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "thermite-stage0-preflight-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(dir.join("debian")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn verify_seed_prerequisites_accepts_documented_lines() {
+        let dir = seed_preflight_dir("ok");
+        std::fs::write(dir.join("debian/control"), PREFLIGHT_CONTROL).unwrap();
+        std::fs::write(dir.join("debian/rules"), PREFLIGHT_RULES).unwrap();
+        assert!(verify_seed_prerequisites(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_seed_prerequisites_allows_gate_c_removals() {
+        // dh-cargo and the vendored-sources call are legitimately absent after
+        // the Gate C compatibility fix; only the required lines matter.
+        let control = PREFLIGHT_CONTROL
+            .lines()
+            .filter(|l| !is_dh_cargo_line(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let rules = PREFLIGHT_RULES
+            .lines()
+            .filter(|l| !is_stage0_rules_vendor_line(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let dir = seed_preflight_dir("gate-c");
+        std::fs::write(dir.join("debian/control"), control).unwrap();
+        std::fs::write(dir.join("debian/rules"), rules).unwrap();
+        assert!(verify_seed_prerequisites(&dir).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_seed_prerequisites_requires_dlstage0_build_deps() {
+        let control = PREFLIGHT_CONTROL
+            .lines()
+            .filter(|l| !is_dlstage0_dep_line(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let dir = seed_preflight_dir("no-dlstage0");
+        std::fs::write(dir.join("debian/control"), control).unwrap();
+        std::fs::write(dir.join("debian/rules"), PREFLIGHT_RULES).unwrap();
+        let err = verify_seed_prerequisites(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("dlstage0"),
+            "error should name the missing dlstage0 build-dependencies: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_seed_prerequisites_requires_rules_error_line() {
+        let rules = PREFLIGHT_RULES
+            .lines()
+            .filter(|l| !is_stage0_rules_error_line(l))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n";
+        let dir = seed_preflight_dir("no-error-line");
+        std::fs::write(dir.join("debian/control"), PREFLIGHT_CONTROL).unwrap();
+        std::fs::write(dir.join("debian/rules"), rules).unwrap();
+        let err = verify_seed_prerequisites(&dir).unwrap_err();
+        assert!(
+            err.to_string().contains("No suitable Rust toolchain"),
+            "error should name the missing rules abort: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
