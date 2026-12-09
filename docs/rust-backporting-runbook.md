@@ -1688,6 +1688,19 @@ mv ../rustc_<...>.orig-stage0.tar.xz \
    ../rustc-<X.Y>_<X.Y.Z>+dfsg~<release_number>~stage0.orig-stage0.tar.xz
 ```
 
+Then clean up the files the rule left behind, keeping the `stage0/` directory
+(the official docs' "clean up any modified files, with the exception of the
+newly created `stage0` directory"). The rule stages the downloaded dist
+tarballs in `stage0/` — which matches the `orig-stage0` component tarball and
+must be kept — but also materialises rustbuild's cache layout under `build/`:
+a `build/cache -> ../stage0` symlink and the extracted toolchain under
+`build/<triple>/stage0/`. Remove `build/` before building the source package,
+or `dpkg-source -b` fails with "unrepresentable changes to source":
+
+```shell
+rm -rf build
+```
+
 > **Pre-condition:** `RUST_BOOTSTRAP_DIR` must point to a local toolchain at version `<X.Y.Z>`.  
 > **On failure:** If the rule cannot download binaries, check network access and that the
 > upstream release exists at `https://static.rust-lang.org/dist/`.

@@ -290,7 +290,7 @@ at a nonexistent bootstrap source.
    build-dependency or the `dh-cargo-vendored-sources` call is only noted
    (the Gate C fix may already have removed them).
 1. Copy the prepared working tree with `stage0::copy_tree()` (excludes `.git`,
-   `.pc`, leftover `stage0/`).
+   `.pc`, leftover `stage0/` and `build/`).
 2. Derive the seed `~ppaN` upload number automatically from
    `launchpad::ppa_source_versions()` (any publication status) via
    `ppa::next_ppa_upload_number()` — a manual `prompt_input` number is only
@@ -310,7 +310,14 @@ at a nonexistent bootstrap source.
    tree (downloads pre-built compilers for all supported architectures, slow),
    then rename `rustc_<upstream>.orig-stage0.tar.xz` to
    `rustc-<X.Y>_<upstream~stage0>.orig-stage0.tar.xz`.
-6. `stage0::apply_seed_edits()` — comment out in the seed tree only:
+6. `stage0::clean_rule_artifacts()` — remove the rule's `build/` leftovers
+   (rustbuild's `build/cache -> ../stage0` symlink and the extracted toolchain
+   under `build/<triple>/stage0/`), keeping the `stage0/` directory that
+   matches the `orig-stage0` component tarball. This is the official docs'
+   "clean up any modified files, with the exception of the stage0 directory"
+   step; leaving `build/` in place makes `dpkg-source -b` fail with
+   "unrepresentable changes to source".
+7. `stage0::apply_seed_edits()` — comment out in the seed tree only:
    - `debian/control`: the `dh-cargo` build-dependency and the
      `cargo-<X.Y_old> | cargo-<X.Y>` / `rustc-<X.Y_old> | rustc-<X.Y>`
      `<!pkg.rustc.dlstage0>` build-dependencies (§ D.3);
@@ -318,16 +325,16 @@ at a nonexistent bootstrap source.
      the `dh-cargo-vendored-sources` validation call (§ D.4).
    Zero matches are not an error (the Gate C fix may already have removed them).
    The architecture-restricted variant of § D.3 is not automated.
-7. `quilt_pop_all` + `clean_build_artifacts` + `run_dpkg_buildpackage_source` in
+8. `quilt_pop_all` + `clean_build_artifacts` + `run_dpkg_buildpackage_source` in
    the seed tree; locate the seed `.changes` with `find_changes_file_for()`.
-8. Ensure the seed PPA `rustc-<X.Y>-<release>-stage0` exists
+9. Ensure the seed PPA `rustc-<X.Y>-<release>-stage0` exists
    (`launchpad::ppa_exists()`; created on demand via `ppa::create_ppa` with the
    `security` pocket, so the pocket is set before the first upload) and upload
    (`ppa::dput_to_ppa`); both honour `--dry-run`. A failed `ppa create` does
    not abort — the upload is the real gate.
-9. Info-box: the stage0 tarball is large (slow upload/build); the user must
-   confirm on Launchpad that BOTH `rustc-<X.Y>` and `cargo-<X.Y>` are published
-   for the release on every architecture before continuing.
+10. Info-box: the stage0 tarball is large (slow upload/build); the user must
+    confirm on Launchpad that BOTH `rustc-<X.Y>` and `cargo-<X.Y>` are published
+    for the release on every architecture before continuing.
 
 Downstream effects of `--stage0`:
 

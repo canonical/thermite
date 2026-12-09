@@ -2056,6 +2056,12 @@ async fn run_stage0_seed_build(
             .await?;
     println!("  Stage0 tarball: {}", stage0_tarball.display());
 
+    // The rule leaves rustbuild's cache layout under build/ (the docs' "clean
+    // up any modified files, with the exception of the stage0 directory");
+    // leaving it in place makes dpkg-source -b fail with unrepresentable
+    // changes.
+    stage0::clean_rule_artifacts(&seed_repo)?;
+
     stage0::apply_seed_edits(&seed_repo).await?;
 
     build::quilt_pop_all(&seed_repo).await?;

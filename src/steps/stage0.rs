@@ -56,11 +56,12 @@ fn upstream_component(version_str: &str) -> &str {
 /// copy of the current tree (a stale seed tree from an aborted run would carry
 /// half-applied state into the seed package). The copy excludes `.git` (the
 /// seed is a throwaway build tree), `.pc` (quilt state — patches are applied
-/// fresh by the build) and any leftover `stage0/` directory. The tree can be
+/// fresh by the build), `stage0/` (recreated by the stage0 rule) and `build/`
+/// (rustbuild output — never part of the source package). The tree can be
 /// several GB; this is a real copy because the seed build mutates shared files
 /// in place.
 ///
-/// The copy is a `tar` stream with the three exclusions anchored to the top
+/// The copy is a `tar` stream with the exclusions anchored to the top
 /// level, so `.git` is never written to disk (it can be hundreds of MB) and
 /// nested directories that happen to share those names survive. The trailing
 /// `rm -rf` is a no-op safety net in case the exclusion patterns ever stop
@@ -79,9 +80,10 @@ pub async fn copy_tree(repo_dir: &Path, seed_repo: &Path) -> Result<()> {
             "set -o pipefail; \
              rm -rf \"$2\" \
              && mkdir -p \"$(dirname \"$2\")\" \"$2\" \
-             && tar -C \"$1\" --exclude=./.git --exclude=./.pc --exclude=./stage0 -cf - . \
+             && tar -C \"$1\" --exclude=./.git --exclude=./.pc --exclude=./stage0 \
+                     --exclude=./build -cf - . \
              | tar -C \"$2\" -xf - \
-             && rm -rf \"$2\"/.git \"$2\"/.pc \"$2\"/stage0",
+             && rm -rf \"$2\"/.git \"$2\"/.pc \"$2\"/stage0 \"$2\"/build",
             "copy-tree",
             &src,
             &dst,
@@ -194,6 +196,35 @@ pub async fn generate_stage0_tarball(
     let dest = parent.join(format!("rustc-{rust_short}_{upstream}.orig-stage0.tar.xz"));
     std::fs::rename(&produced, &dest)?;
     Ok(dest)
+}
+
+/// Remove the `build/` artifacts that `debian/rules source_orig-stage0` leaves
+/// in the tree — the official docs' "clean up any modified files, with the
+/// exception of the newly created `stage0` directory, which should be kept".
+///
+/// The rule stages the downloaded dist tarballs in `stage0/` (which matches
+/// the `orig-stage0` component tarball dpkg-source unpacks there, and must be
+/// kept) and materialises rustbuild's cache layout under `build/`: a
+/// `build/cache -> ../stage0` symlink and the extracted toolchain under
+/// `build/<triple>/stage0/`. Nothing under `build/` is covered by the patch
+/// series, so `dpkg-source -b` fails with "unrepresentable changes to source"
+/// when they are left in place; the real build recreates them from the
+/// `orig-stage0` tarball.
+///
+/// # Errors
+///
+/// Returns any I/O error raised while removing the directory.
+pub fn clean_rule_artifacts(seed_repo: &Path) -> Result<()> {
+    let build_dir = seed_repo.join("build");
+    if build_dir.exists() {
+        info!(
+            "removing {} (source_orig-stage0 leftover)",
+            build_dir.display()
+        );
+        std::fs::remove_dir_all(&build_dir)?;
+        println!("  Removed source_orig-stage0 build/ leftovers.");
+    }
+    Ok(())
 }
 
 /// Find the newest entry in `dir` whose name starts with `prefix` and ends
@@ -665,7 +696,7 @@ mod tests {
         ));
         let src = tmp.join("src");
         let dst = tmp.join("dst/repo");
-        for dir in ["src/stage0", "src/other", ".git", ".pc", "stage0"] {
+        for dir in ["src/stage0", "src/other", ".git", ".pc", "stage0", "build"] {
             std::fs::create_dir_all(src.join(dir)).unwrap();
         }
         std::fs::write(src.join("README"), "top").unwrap();
@@ -674,6 +705,7 @@ mod tests {
         std::fs::write(src.join("src/other/g"), "other").unwrap();
         std::fs::write(src.join(".git/HEAD"), "git").unwrap();
         std::fs::write(src.join("stage0/blob"), "binaries").unwrap();
+        std::fs::write(src.join("build/artifact"), "rustbuild output").unwrap();
         symlink("README", src.join("link")).unwrap();
 
         // A stale destination must be replaced wholesale.
@@ -697,10 +729,47 @@ mod tests {
         assert!(!dst.join(".git").exists());
         assert!(!dst.join(".pc").exists());
         assert!(!dst.join("stage0").exists());
+        assert!(!dst.join("build").exists());
         assert!(
             !dst.join("stale").exists(),
             "stale destination content must be replaced"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clean_rule_artifacts_removes_build_and_keeps_stage0() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-clean-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("build/x86_64-unknown-linux-gnu/stage0/bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("stage0/2026-05-28")).unwrap();
+        std::os::unix::fs::symlink("../stage0", tmp.join("build/cache")).unwrap();
+        std::fs::write(
+            tmp.join("build/x86_64-unknown-linux-gnu/stage0/bin/cargo"),
+            "bin",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("stage0/2026-05-28/rustc.tar.xz"), "cached").unwrap();
+
+        clean_rule_artifacts(&tmp).unwrap();
+
+        assert!(
+            !tmp.join("build").exists(),
+            "the rustbuild cache layout must be removed"
+        );
+        assert!(
+            tmp.join("stage0/2026-05-28/rustc.tar.xz").exists(),
+            "the stage0 staging directory must be kept"
+        );
+
+        // A second pass (no build/ left) must be a no-op.
+        clean_rule_artifacts(&tmp).unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
