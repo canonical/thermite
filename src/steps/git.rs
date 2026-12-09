@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{Result, ThermiteError};
 use crate::shell::{run_command, which};
 
 /// Verify that every program in `tools` is available on `PATH`.
@@ -125,6 +125,43 @@ pub async fn reset_experimental_branch(repo_dir: &Path) -> Result<()> {
 pub async fn cherry_pick(repo_dir: &Path, commit: &str) -> Result<()> {
     run_command("git", &["cherry-pick", commit], repo_dir, &[]).await?;
     Ok(())
+}
+
+/// Simulate cherry-picking `commit` onto `HEAD` and report whether it would
+/// apply without conflicts.
+///
+/// Uses `git merge-tree --write-tree` (git >= 2.38), which performs the same
+/// three-way merge as a cherry-pick (merge base = the commit's parent, ours =
+/// HEAD, theirs = the commit) entirely in memory, so the working tree is never
+/// touched. Exit 1 means conflicts; other errors (e.g. the commit is not
+/// present in the repository) are returned as `Err`.
+pub async fn cherry_pick_applies_cleanly(repo_dir: &Path, commit: &str) -> Result<bool> {
+    match run_command(
+        "git",
+        &[
+            "merge-tree",
+            "--write-tree",
+            &format!("--merge-base={commit}^"),
+            "HEAD",
+            commit,
+        ],
+        repo_dir,
+        &[],
+    )
+    .await
+    {
+        Ok(_) => Ok(true),
+        Err(ThermiteError::CommandFailed { code: 1, .. }) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Abort an in-progress cherry-pick, restoring the pre-pick state.
+///
+/// Errors are ignored: "no cherry-pick in progress" is not a failure of the
+/// rollback itself.
+pub async fn abort_cherry_pick(repo_dir: &Path) {
+    let _ = run_command("git", &["cherry-pick", "--abort"], repo_dir, &[]).await;
 }
 
 /// Restore a file to its committed state using `git restore`.
@@ -453,6 +490,72 @@ mod tests {
         checkout_remote_branch(&work, "origin", "noble-1.85")
             .await
             .unwrap();
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    /// `cherry_pick_applies_cleanly` must report `true` when the commit merges
+    /// into HEAD cleanly and `false` when it would conflict, without touching
+    /// the working tree or leaving cherry-pick state behind in either case.
+    #[tokio::test]
+    async fn cherry_pick_applies_cleanly_reports_conflicts_without_touching_the_tree() {
+        use std::fs;
+        use std::path::Path;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-cherry-pick-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        async fn git(args: &[&str], cwd: &Path) -> crate::shell::CommandOutput {
+            run_command("git", args, cwd, &[]).await.unwrap()
+        }
+        // Repo-local identity and signing override so test commits never
+        // require a signing agent (see the AGENTS.md 1Password gotcha).
+        git(&["init"], &work).await;
+        git(&["config", "user.email", "t@t"], &work).await;
+        git(&["config", "user.name", "t"], &work).await;
+        git(&["config", "commit.gpgsign", "false"], &work).await;
+
+        // Base commit.
+        fs::write(work.join("pkg"), "line\n").unwrap();
+        git(&["add", "pkg"], &work).await;
+        git(&["commit", "-m", "base"], &work).await;
+        git(&["branch", "-M", "main"], &work).await;
+
+        // The commit to probe: changes the file's only line.
+        git(&["checkout", "-b", "fix"], &work).await;
+        fs::write(work.join("pkg"), "two\n").unwrap();
+        git(&["commit", "-am", "the fix"], &work).await;
+
+        // An unrelated change on main: the fix must merge cleanly onto it.
+        git(&["checkout", "main"], &work).await;
+        fs::write(work.join("other"), "x\n").unwrap();
+        git(&["add", "other"], &work).await;
+        git(&["commit", "-m", "unrelated"], &work).await;
+        assert!(
+            cherry_pick_applies_cleanly(&work, "fix").await.unwrap(),
+            "a change to a different region must apply cleanly"
+        );
+
+        // A conflicting change to the same line: the probe must report false.
+        fs::write(work.join("pkg"), "other\n").unwrap();
+        git(&["commit", "-am", "conflicting"], &work).await;
+        assert!(
+            !cherry_pick_applies_cleanly(&work, "fix").await.unwrap(),
+            "a conflicting change to the same line must not apply cleanly"
+        );
+
+        // Neither probe may have touched the working tree or left state.
+        assert_eq!(fs::read_to_string(work.join("pkg")).unwrap(), "other\n");
+        let status = git(&["status", "--porcelain"], &work).await;
+        assert!(status.stdout.trim().is_empty());
 
         let _ = fs::remove_dir_all(&tmp);
     }
