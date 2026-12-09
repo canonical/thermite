@@ -29,6 +29,15 @@ const REQUIRED_TOOLS: &[&str] = &[
     "ppa",
 ];
 
+/// The foundations commit that disables dh-cargo (commenting it out of
+/// Build-Depends and removing the dh-cargo-vendored-sources invocation from
+/// debian/rules), offered as a Phase 4 quick-fix when the dh-cargo gate fails.
+const DH_CARGO_FIX_COMMIT: &str = "48d9838aee73b5e49d53d8cf309e9e09da965226";
+
+/// The branch `DH_CARGO_FIX_COMMIT` lives on; display-only (the pick uses the
+/// immutable SHA, which is local after Phase 2's `git fetch --all`).
+const DH_CARGO_FIX_SOURCE: &str = "foundations/jammy-1.92";
+
 // ── Per-phase documentation ───────────────────────────────────────────────────
 
 /// Base URL for the official backport-rust documentation page.
@@ -280,6 +289,39 @@ fn resolve_source_branch_name<'a>(
         Some(fallback)
     } else {
         None
+    }
+}
+
+/// Probe whether the dh-cargo quick-fix commit (`DH_CARGO_FIX_COMMIT`) can be
+/// applied to the current tree, and whether the Phase 4 menu should offer it.
+///
+/// The probe only runs when the dh-cargo check needs attention. The fix is
+/// offered when it simulates cleanly; any other outcome appends a cause line
+/// to the dh-cargo check's evidence so the failure list explains why the
+/// quick-fix is unavailable.
+async fn probe_dh_cargo_quick_fix(repo_dir: &Path, results: &mut [compat::CheckResult]) -> bool {
+    let Some(dh_cargo) = results
+        .iter_mut()
+        .find(|r| r.name == "dh-cargo" && r.outcome.kind == compat::OutcomeKind::NeedsAttention)
+    else {
+        return false;
+    };
+    match git::cherry_pick_applies_cleanly(repo_dir, DH_CARGO_FIX_COMMIT).await {
+        Ok(true) => true,
+        Ok(false) => {
+            dh_cargo.outcome.evidence.push(format!(
+                "Quick-fix unavailable: cherry-picking {DH_CARGO_FIX_COMMIT} (Disable \
+                 dh-cargo, from {DH_CARGO_FIX_SOURCE}) would conflict with the current tree"
+            ));
+            false
+        }
+        Err(e) => {
+            dh_cargo.outcome.evidence.push(format!(
+                "Quick-fix unavailable: could not verify that {DH_CARGO_FIX_COMMIT} \
+                 (Disable dh-cargo, from {DH_CARGO_FIX_SOURCE}) applies cleanly: {e}"
+            ));
+            false
+        }
     }
 }
 
@@ -809,120 +851,163 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     print_phase_header(4, "Compatibility Checks");
     print_phase_explanation(4);
 
-    info!(
-        "running compatibility checks for target release {}",
-        release
-    );
-    let check_results = compat::run_all_checks(repo_dir, release).await;
-
-    // Track how each check concluded so the summary line is accurate.
-    let mut satisfied_archive = 0usize;
-    let mut satisfied_packaging = 0usize;
-    let mut attention_count = 0usize;
-    let mut unknown_count = 0usize;
-    let mut archive_check_failed_count = 0usize;
-
-    for result in &check_results {
-        println!("\n  {}", result.name);
-        let outcome = &result.outcome;
-        match outcome.kind {
-            compat::OutcomeKind::SatisfiedFromArchive => {
-                println!("    Archive: \u{2714} {}", outcome.summary);
-                satisfied_archive += 1;
-            }
-            compat::OutcomeKind::SatisfiedByPackaging => {
-                println!("    \u{2714} {}", outcome.summary);
-                satisfied_packaging += 1;
-            }
-            compat::OutcomeKind::NeedsAttention => {
-                println!("    \u{2717} {}", outcome.summary);
-                attention_count += 1;
-            }
-            compat::OutcomeKind::Unknown => {
-                println!("    Could not infer automatically — {}", outcome.summary);
-                unknown_count += 1;
-            }
-            compat::OutcomeKind::ArchiveCheckFailed => {
-                println!("    Archive: could not check ({})", outcome.summary);
-                archive_check_failed_count += 1;
-            }
-        }
-        for line in &outcome.evidence {
-            println!("      - {line}");
-        }
-
-        if result.outcome.kind == compat::OutcomeKind::NeedsAttention && !result.guidance.is_empty()
-        {
-            println!("    Action needed: {}", result.guidance);
-        }
-        if !result.is_ok() && !result.url.is_empty() {
-            println!("    Reference: {}", result.url);
-        }
-    }
-
-    // Print a summary line.
-    println!();
-    let total = check_results.len();
-    let satisfied = satisfied_archive + satisfied_packaging;
-    let split = if satisfied_packaging > 0 {
-        format!(
-            " ({satisfied_archive} from the archive, {satisfied_packaging} already handled by the packaging)"
-        )
-    } else {
-        String::new()
-    };
-    let mut issues: Vec<String> = Vec::new();
-    if attention_count > 0 {
-        issues.push(format!("{attention_count} need attention"));
-    }
-    if unknown_count > 0 {
-        issues.push(format!("{unknown_count} could not infer"));
-    }
-    if archive_check_failed_count > 0 {
-        issues.push(format!(
-            "{archive_check_failed_count} archive checks failed"
-        ));
-    }
-
-    if issues.is_empty() {
-        println!("  Summary: {satisfied}/{total} checks satisfied{split} — no action needed.");
-    } else {
-        println!(
-            "  Summary: {satisfied}/{total} checks satisfied{split}; {}.",
-            issues.join(", ")
+    // The loop re-runs the checks after the dh-cargo quick-fix applies.
+    loop {
+        info!(
+            "running compatibility checks for target release {}",
+            release
         );
+        let mut check_results = compat::run_all_checks(repo_dir, release).await;
+        let dh_cargo_quick_fix = probe_dh_cargo_quick_fix(repo_dir, &mut check_results).await;
 
-        let needs_tarball_regen = check_results.iter().any(|r| r.needs_tarball_regen);
-        let mut box_lines: Vec<&str> = vec![
-            "Apply all needed changes to debian/control, debian/control.in,",
-            "debian/copyright, debian/rules, and the bootstrap config template",
-            "(debian/config.toml.in or debian/bootstrap.toml.in) as described",
-            "above. Commit them together before continuing.",
-            "",
-        ];
-        if needs_tarball_regen {
-            box_lines.extend([
-                "If vendoring LLVM or libgit2 is still needed, the orig tarball",
-                "(Phase 5) must be regenerated after editing Files-Excluded in",
-                "debian/copyright.",
-                "",
-            ]);
+        // Track how each check concluded so the summary line is accurate.
+        let mut satisfied_archive = 0usize;
+        let mut satisfied_packaging = 0usize;
+        let mut attention_count = 0usize;
+        let mut unknown_count = 0usize;
+        let mut archive_check_failed_count = 0usize;
+
+        for result in &check_results {
+            println!("\n  {}", result.name);
+            let outcome = &result.outcome;
+            match outcome.kind {
+                compat::OutcomeKind::SatisfiedFromArchive => {
+                    println!("    Archive: \u{2714} {}", outcome.summary);
+                    satisfied_archive += 1;
+                }
+                compat::OutcomeKind::SatisfiedByPackaging => {
+                    println!("    \u{2714} {}", outcome.summary);
+                    satisfied_packaging += 1;
+                }
+                compat::OutcomeKind::NeedsAttention => {
+                    println!("    \u{2717} {}", outcome.summary);
+                    attention_count += 1;
+                }
+                compat::OutcomeKind::Unknown => {
+                    println!("    Could not infer automatically — {}", outcome.summary);
+                    unknown_count += 1;
+                }
+                compat::OutcomeKind::ArchiveCheckFailed => {
+                    println!("    Archive: could not check ({})", outcome.summary);
+                    archive_check_failed_count += 1;
+                }
+            }
+            for line in &outcome.evidence {
+                println!("      - {line}");
+            }
+
+            if result.outcome.kind == compat::OutcomeKind::NeedsAttention
+                && !result.guidance.is_empty()
+            {
+                println!("    Action needed: {}", result.guidance);
+            }
+            if !result.is_ok() && !result.url.is_empty() {
+                println!("    Reference: {}", result.url);
+            }
         }
-        box_lines.extend([
+
+        // Print a summary line.
+        println!();
+        let total = check_results.len();
+        let satisfied = satisfied_archive + satisfied_packaging;
+        let split = if satisfied_packaging > 0 {
+            format!(
+                " ({satisfied_archive} from the archive, {satisfied_packaging} already handled by the packaging)"
+            )
+        } else {
+            String::new()
+        };
+        let mut issues: Vec<String> = Vec::new();
+        if attention_count > 0 {
+            issues.push(format!("{attention_count} need attention"));
+        }
+        if unknown_count > 0 {
+            issues.push(format!("{unknown_count} could not infer"));
+        }
+        if archive_check_failed_count > 0 {
+            issues.push(format!(
+                "{archive_check_failed_count} archive checks failed"
+            ));
+        }
+
+        if issues.is_empty() {
+            println!("  Summary: {satisfied}/{total} checks satisfied{split} — no action needed.");
+        } else {
+            println!(
+                "  Summary: {satisfied}/{total} checks satisfied{split}; {}.",
+                issues.join(", ")
+            );
+
+            let needs_tarball_regen = check_results.iter().any(|r| r.needs_tarball_regen);
+            let mut box_lines: Vec<&str> = vec![
+                "Apply all needed changes to debian/control, debian/control.in,",
+                "debian/copyright, debian/rules, and the bootstrap config template",
+                "(debian/config.toml.in or debian/bootstrap.toml.in) as described",
+                "above. Commit them together before continuing.",
+                "",
+            ];
+            if needs_tarball_regen {
+                box_lines.extend([
+                    "If vendoring LLVM or libgit2 is still needed, the orig tarball",
+                    "(Phase 5) must be regenerated after editing Files-Excluded in",
+                    "debian/copyright.",
+                    "",
+                ]);
+            }
+            box_lines.extend([
             "Full documentation:",
             "  https://documentation.ubuntu.com/project/maintainers/niche-package-maintenance/rustc/backport-rust/",
         ]);
-        print_info_box("Guidance for checks needing attention", &box_lines);
-    }
+            print_info_box("Guidance for checks needing attention", &box_lines);
+        }
 
-    if prompt_select(
-        "All applicable compatibility changes worked through and committed?",
-        &["Continue", "Abort"],
-        0,
-    ) != 0
-    {
-        println!("Aborted.");
-        return Ok(());
+        let quick_fix_label = format!(
+            "Quick-fix: cherry-pick the dh-cargo fix from {DH_CARGO_FIX_SOURCE} and re-run the checks"
+        );
+        let mut options: Vec<&str> = vec!["Continue"];
+        if dh_cargo_quick_fix {
+            options.push(&quick_fix_label);
+        }
+        options.push("Abort");
+        let choice = prompt_select(
+            "All applicable compatibility changes worked through and committed?",
+            &options,
+            0,
+        );
+        if choice == options.len() - 1 {
+            println!("Aborted.");
+            return Ok(());
+        }
+        if choice == 1 {
+            match git::cherry_pick(repo_dir, DH_CARGO_FIX_COMMIT).await {
+                Ok(()) => {
+                    println!(
+                        "  Quick-fix applied: cherry-picked {} (Disable dh-cargo) from \
+                         {DH_CARGO_FIX_SOURCE} — re-running the compatibility checks.",
+                        &DH_CARGO_FIX_COMMIT[..8]
+                    );
+                    continue;
+                }
+                Err(e) => {
+                    git::abort_cherry_pick(repo_dir).await;
+                    let err_line = format!("Error: {e}");
+                    print_info_box(
+                        "Quick-fix failed",
+                        &[
+                            "The cherry-pick of the dh-cargo fix did not apply. The working",
+                            "tree has been restored to its previous state (cherry-pick aborted).",
+                            "",
+                            &err_line,
+                            "",
+                            "Apply the fix manually as described in the guidance above, then",
+                            "choose Continue or Abort below.",
+                        ],
+                    );
+                    continue;
+                }
+            }
+        }
+        break;
     }
 
     // ── Phase 5: Generate Orig Tarball ───────────────────────────────────────
