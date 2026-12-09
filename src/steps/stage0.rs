@@ -60,6 +60,12 @@ fn upstream_component(version_str: &str) -> &str {
 /// several GB; this is a real copy because the seed build mutates shared files
 /// in place.
 ///
+/// The copy is a `tar` stream with the three exclusions anchored to the top
+/// level, so `.git` is never written to disk (it can be hundreds of MB) and
+/// nested directories that happen to share those names survive. The trailing
+/// `rm -rf` is a no-op safety net in case the exclusion patterns ever stop
+/// matching GNU tar's `./`-prefixed member names.
+///
 /// # Errors
 ///
 /// Returns any I/O or command error raised while copying.
@@ -70,9 +76,11 @@ pub async fn copy_tree(repo_dir: &Path, seed_repo: &Path) -> Result<()> {
         "bash",
         &[
             "-c",
-            "rm -rf \"$2\" \
-             && mkdir -p \"$(dirname \"$2\")\" \
-             && cp -a \"$1\"/. \"$2\"/ \
+            "set -o pipefail; \
+             rm -rf \"$2\" \
+             && mkdir -p \"$(dirname \"$2\")\" \"$2\" \
+             && tar -C \"$1\" --exclude=./.git --exclude=./.pc --exclude=./stage0 -cf - . \
+             | tar -C \"$2\" -xf - \
              && rm -rf \"$2\"/.git \"$2\"/.pc \"$2\"/stage0",
             "copy-tree",
             &src,
@@ -642,5 +650,58 @@ mod tests {
         assert_eq!(out, "#a\n#b\n");
         let (out, _) = comment_out_matching("a\nb", |_| true);
         assert_eq!(out, "#a\n#b");
+    }
+
+    #[tokio::test]
+    async fn copy_tree_excludes_top_level_entries_and_preserves_nested_stage0() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-copy-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let src = tmp.join("src");
+        let dst = tmp.join("dst/repo");
+        for dir in ["src/stage0", "src/other", ".git", ".pc", "stage0"] {
+            std::fs::create_dir_all(src.join(dir)).unwrap();
+        }
+        std::fs::write(src.join("README"), "top").unwrap();
+        std::fs::write(src.join("src/lib.rs"), "code").unwrap();
+        std::fs::write(src.join("src/stage0/keep"), "nested").unwrap();
+        std::fs::write(src.join("src/other/g"), "other").unwrap();
+        std::fs::write(src.join(".git/HEAD"), "git").unwrap();
+        std::fs::write(src.join("stage0/blob"), "binaries").unwrap();
+        symlink("README", src.join("link")).unwrap();
+
+        // A stale destination must be replaced wholesale.
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(dst.join("stale"), "old").unwrap();
+
+        copy_tree(&src, &dst).await.unwrap();
+
+        assert!(dst.join("README").exists());
+        assert!(dst.join("src/lib.rs").exists());
+        assert!(dst.join("src/other/g").exists());
+        assert!(
+            dst.join("src/stage0/keep").exists(),
+            "a nested stage0 directory must survive the copy"
+        );
+        assert_eq!(
+            std::fs::read_link(dst.join("link")).unwrap(),
+            Path::new("README"),
+            "symlinks must be preserved"
+        );
+        assert!(!dst.join(".git").exists());
+        assert!(!dst.join(".pc").exists());
+        assert!(!dst.join("stage0").exists());
+        assert!(
+            !dst.join("stale").exists(),
+            "stale destination content must be replaced"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
