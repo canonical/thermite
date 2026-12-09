@@ -186,6 +186,17 @@ staging PPA autopkgtests.
     `debian/rules`, or a vendored source still listed in `Files-Excluded`);
   - could not infer automatically — evidence missing or contradictory; both sides are
     reported so the maintainer can investigate.
+- dh-cargo quick-fix — when the dh-cargo check needs attention, thermite probes whether
+  the foundations "Disable dh-cargo" commit (`48d9838…`, from `foundations/jammy-1.92`,
+  local after Phase 2's `git fetch --all`) applies without conflicts, using an in-memory
+  `git merge-tree --write-tree` simulation:
+  - applies cleanly → the Continue/Abort menu gains a third option; selecting it
+    cherry-picks the commit and re-runs the whole phase (checks are re-evaluated, with
+    Launchpad results served from cache);
+  - conflicts / commit missing / probe error → no option is offered; the cause is
+    appended to the dh-cargo check's evidence lines;
+  - cherry-pick failure at pick time → `git cherry-pick --abort` restores the tree, an
+    error box names the failure, and the menu is re-presented.
 - Checks satisfied by the packaging skip the archive lookup; the summary counts each
   check once (`N/M checks satisfied (A from the archive, B already handled by the
   packaging); ...`).
