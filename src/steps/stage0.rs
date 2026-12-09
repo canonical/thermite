@@ -134,7 +134,7 @@ pub async fn place_base_tarballs(
                     stdout: String::new(),
                     stderr: format!(
                         "orig tarball not found: {}\n\
-                         Run Phases 5–6 of the backport first.",
+                         Run Phases 4–5 of the backport first.",
                         source.display()
                     ),
                 });
