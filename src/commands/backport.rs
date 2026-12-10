@@ -1359,13 +1359,29 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                     }
                 };
             }
-            1 => match launchpad::ppa_exists(lpuser, &seed_ppa_name).await {
-                Ok(true) => {
-                    stage0_seed_ppa = Some(seed_ppa_ref.clone());
-                    println!("  Continuing with existing seed PPA: {seed_ppa_ref}");
+            1 => {
+                // Probe the seed PPA fallback sequence: a seed upload that was
+                // rejected for reusing a tarball filename with different
+                // contents continues in -stage0-2, -stage0-3, ...
+                let mut candidates: Vec<String> = Vec::new();
+                let mut candidate = seed_ppa_name.clone();
+                for _ in 0..3 {
+                    if launchpad::ppa_exists(lpuser, &candidate)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        candidates.push(candidate.clone());
+                    }
+                    match stage0::next_seed_ppa_name(&candidate) {
+                        Some(next) => candidate = next,
+                        None => break,
+                    }
                 }
-                Ok(false) => {
-                    println!("  WARNING: seed PPA {seed_ppa_ref} does not exist on Launchpad.");
+                if candidates.is_empty() {
+                    println!(
+                        "  WARNING: no seed PPA ({seed_ppa_name}, {seed_ppa_name}-2, ...) \
+                         exists on Launchpad."
+                    );
                     match prompt_select(
                         "The real build cannot resolve its bootstrap compiler without it.",
                         &["Continue anyway", "Abort"],
@@ -1377,12 +1393,37 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                             return Ok(());
                         }
                     }
+                } else {
+                    let mut options: Vec<String> = candidates
+                        .iter()
+                        .map(|c| format!("Use ppa:{lpuser}/{c}"))
+                        .collect();
+                    options.push("Enter a different seed PPA name".to_owned());
+                    options.push("Abort".to_owned());
+                    let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+                    let choice = prompt_select(
+                        "Which PPA holds the published stage0 seed build?",
+                        &option_refs,
+                        0,
+                    );
+                    if choice == options.len() - 1 {
+                        println!("Aborted.");
+                        return Ok(());
+                    }
+                    let picked = if choice < candidates.len() {
+                        candidates[choice].clone()
+                    } else {
+                        let input = prompt_input("Seed PPA name (under your Launchpad user):");
+                        if input.is_empty() {
+                            println!("Aborted.");
+                            return Ok(());
+                        }
+                        input
+                    };
+                    stage0_seed_ppa = Some(format!("{lpuser}/{picked}"));
+                    println!("  Continuing with existing seed PPA: {lpuser}/{picked}");
                 }
-                Err(e) => {
-                    println!("  Could not check Launchpad for seed PPA {seed_ppa_ref}: {e}");
-                    stage0_seed_ppa = Some(seed_ppa_ref.clone());
-                }
-            },
+            }
             _ => {
                 println!("Aborted.");
                 return Ok(());
@@ -2082,49 +2123,78 @@ async fn run_stage0_seed_build(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // The seed PPA must exist and be configured before the upload: the
-    // security pocket (ppa create sets it) and all processors (the ppa
-    // create default) are in place when the build is queued, so the build
-    // never runs against the wrong dependency set.
-    let seed_ppa_exists = match launchpad::ppa_exists(lpuser, &seed_ppa_name).await {
-        Ok(found) => found,
-        Err(e) => {
-            println!("  Could not check Launchpad for seed PPA {seed_ppa_ref}: {e}");
-            false
+    // dput refuses to re-upload a `.changes` file it has already uploaded
+    // once (its `.ppa.upload` marker) — and the marker is written even when
+    // Launchpad REJECTS the upload, which is exactly the fallback case. The
+    // marker is a local convenience guard; Launchpad decides acceptance, so
+    // remove it before uploading.
+    let dput_marker = seed_changes.with_extension("ppa.upload");
+    if !params.dry_run && dput_marker.exists() {
+        std::fs::remove_file(&dput_marker)?;
+        println!(
+            "  Removed dput marker {} — a previous upload of this .changes was attempted.",
+            dput_marker.display()
+        );
+    }
+
+    // Upload, falling back to the next seed PPA when Launchpad rejects the
+    // upload: tarball filenames come from the version string, so a regenerated
+    // stage0 tarball (same name, different contents) can never re-enter a PPA
+    // that already received the previous contents. The fallback continues in
+    // rustc-<X.Y>-<release>-stage0-2, -stage0-3, ...; every downstream phase
+    // uses whichever seed PPA the upload actually landed in.
+    let mut upload_ppa_name = seed_ppa_name.clone();
+    let uploaded_ppa_name = loop {
+        ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, false).await?;
+        let upload_ppa_ref = format!("{lpuser}/{upload_ppa_name}");
+        if !confirm_sink(
+            params.dry_run,
+            "Upload stage0 seed source package",
+            &[
+                &format!("  PPA    : {upload_ppa_ref}"),
+                &format!("  Package: {seed_changes_name}"),
+            ],
+        ) {
+            break upload_ppa_name;
+        }
+        match ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await {
+            Ok(()) => {
+                println!("  Uploaded stage0 seed to {upload_ppa_ref}.");
+                break upload_ppa_name;
+            }
+            Err(ThermiteError::CommandFailed { stdout, stderr, .. })
+                if ppa::is_rejection(&stdout, &stderr) =>
+            {
+                println!("  Launchpad rejected the seed upload.");
+                let Some(next) = stage0::next_seed_ppa_name(&upload_ppa_name) else {
+                    return Err(ThermiteError::CommandFailed {
+                        cmd: "stage0 seed upload".to_owned(),
+                        code: 0,
+                        stdout,
+                        stderr,
+                    });
+                };
+                if prompt_select(
+                    "A same-named tarball with different contents already exists in this PPA \
+                     (tarball names come from the version string, so a regenerated stage0 \
+                     tarball cannot re-enter it). Create the next seed PPA and upload there?",
+                    &[
+                        &format!("Create ppa:{lpuser}/{next} and upload there"),
+                        "Abort",
+                    ],
+                    0,
+                ) != 0
+                {
+                    println!("Aborted.");
+                    return Ok(None);
+                }
+                upload_ppa_name = next;
+            }
+            Err(e) => return Err(e),
         }
     };
-    if seed_ppa_exists {
-        println!("  Seed PPA {seed_ppa_ref} already exists on Launchpad.");
-    } else if confirm_sink(
-        params.dry_run,
-        "Create stage0 seed PPA",
-        &[&format!(" PPA: {seed_ppa_ref}")],
-    ) {
-        match ppa::create_ppa(&seed_ppa_name, &[], Some("security")).await {
-            Ok(ppa_url) => {
-                if !ppa_url.is_empty() {
-                    println!("  PPA created: {ppa_url}");
-                }
-            }
-            // A private PPA is invisible to anonymous API queries, so the
-            // existence check can report "missing" for a PPA that is there;
-            // the upload below is the real gate.
-            Err(e) => println!(
-                "  ppa create failed: {e} — continuing; the upload fails if the PPA is missing."
-            ),
-        }
-    }
-    if confirm_sink(
-        params.dry_run,
-        "Upload stage0 seed source package",
-        &[
-            &format!("  PPA    : {seed_ppa_ref}"),
-            &format!("  Package: {seed_changes_name}"),
-        ],
-    ) {
-        ppa::dput_to_ppa(&seed_ppa_ref, &seed_changes).await?;
-        println!("  Uploaded stage0 seed to {seed_ppa_ref}.");
-    }
+    let seed_ppa_name = uploaded_ppa_name;
+    let seed_ppa_ref = format!("{lpuser}/{seed_ppa_name}");
 
     print_info_box(
         "Monitor the stage0 seed PPA build",
@@ -2161,6 +2231,52 @@ async fn run_stage0_seed_build(
         return Ok(None);
     }
     Ok(Some(seed_ppa_ref))
+}
+
+/// Ensure the seed PPA exists, creating it (with the security pocket) when it
+/// does not. A failed existence check or creation does not abort: the upload
+/// is the real gate. `create_confirmed` skips the creation confirmation for a
+/// PPA the user already approved in a fallback prompt (dry-run still skips).
+async fn ensure_seed_ppa_exists(
+    params: &BackportParams,
+    lpuser: &str,
+    ppa_name: &str,
+    create_confirmed: bool,
+) -> Result<()> {
+    let ppa_ref = format!("{lpuser}/{ppa_name}");
+    let exists = match launchpad::ppa_exists(lpuser, ppa_name).await {
+        Ok(found) => found,
+        Err(e) => {
+            println!("  Could not check Launchpad for seed PPA {ppa_ref}: {e}");
+            false
+        }
+    };
+    if exists {
+        println!("  Seed PPA {ppa_ref} already exists on Launchpad.");
+        return Ok(());
+    }
+    if create_confirmed && !params.dry_run
+        || confirm_sink(
+            params.dry_run,
+            "Create stage0 seed PPA",
+            &[&format!(" PPA: {ppa_ref}")],
+        )
+    {
+        match ppa::create_ppa(ppa_name, &[], Some("security")).await {
+            Ok(ppa_url) => {
+                if !ppa_url.is_empty() {
+                    println!("  PPA created: {ppa_url}");
+                }
+            }
+            // A private PPA is invisible to anonymous API queries, so the
+            // existence check can report "missing" for a PPA that is there;
+            // the upload is the real gate.
+            Err(e) => println!(
+                "  ppa create failed: {e} — continuing; the upload fails if the PPA is missing."
+            ),
+        }
+    }
+    Ok(())
 }
 
 /// Find the `.changes` file for a specific source package version.

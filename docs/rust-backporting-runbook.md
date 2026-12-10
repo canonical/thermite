@@ -1790,6 +1790,20 @@ Comment out the two lines that would otherwise abort the build when no packaged 
 Upload to a personal PPA following § 3.8 (adding `~stage0` to the version suffix as per § D.1).
 The stage0 tarball is large; expect upload and build times to be significantly longer than normal.
 
+> **Launchpad PPA filenames are immutable.** A source package's tarball
+> filenames come from the version string's upstream component, which the
+> `~ppaN` upload suffix does not change. If a stage0 tarball must be
+> regenerated with different contents (e.g. after fixing a broken
+> per-architecture download), the same filename can never be re-uploaded to
+> the PPA that received the previous contents — Launchpad rejects the upload
+> with "File ... already exists in ..., but uploaded version has different
+> contents", and deleting the source package does not free the filename.
+> Continue in the next PPA of the sequence (`rustc-<X.Y>-<release>-stage0-2`,
+> `-stage0-3`, ...), created with the same configuration, and point the second
+> build's PPA dependency at the PPA that actually holds the good seed. Also
+> remove dput's `<changes>.ppa.upload` marker before re-uploading the same
+> `.changes` file: dput writes it even for uploads Launchpad rejects.
+>
 > **Ensures:** The package builds successfully using the pre-built stage0 binaries. The resulting
 > binary package is the bootstrapping compiler for the second build.
 

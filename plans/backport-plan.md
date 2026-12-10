@@ -343,7 +343,16 @@ at a nonexistent bootstrap source.
    (`launchpad::ppa_exists()`; created on demand via `ppa::create_ppa` with the
    `security` pocket, so the pocket is set before the first upload) and upload
    (`ppa::dput_to_ppa`); both honour `--dry-run`. A failed `ppa create` does
-   not abort — the upload is the real gate.
+   not abort — the upload is the real gate. `dput_to_ppa` also fails when
+   Launchpad rejects the upload (even when `dput` exits zero). On a rejection
+   because a same-named tarball already exists with different contents —
+   tarball filenames come from the version string, so a regenerated stage0
+   tarball can never re-enter the PPA that received the previous contents —
+   thermite offers the next seed PPA in the fallback sequence
+   (`rustc-<X.Y>-<release>-stage0-2`, `-stage0-3`, ... via
+   `stage0::next_seed_ppa_name()`), creates it with the same configuration and
+   re-uploads there; every downstream phase uses whichever seed PPA the upload
+   actually landed in.
 10. Info-box: the stage0 tarball is large (slow upload/build); the user must
     confirm on Launchpad that BOTH `rustc-<X.Y>` and `cargo-<X.Y>` are published
     for the release on every architecture before continuing.

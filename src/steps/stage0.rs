@@ -419,6 +419,23 @@ pub async fn restore_dh_clean_deletions(repo_dir: &Path, seed_repo: &Path) -> Re
     Ok(restored)
 }
 
+/// The next seed PPA name in the fallback sequence.
+///
+/// Tarball filenames come from the version string, so when Launchpad rejects
+/// a seed upload because a same-named tarball already exists with different
+/// contents (e.g. after a regenerated stage0 tarball), the upload continues
+/// in the next PPA of the sequence: `rustc-X.Y-<release>-stage0` →
+/// `...-stage0-2` → `...-stage0-3` → ... Returns `None` past `-stage0-9` or
+/// for names outside the sequence.
+pub fn next_seed_ppa_name(current: &str) -> Option<String> {
+    if let Some(base) = current.strip_suffix("-stage0") {
+        return Some(format!("{base}-stage0-2"));
+    }
+    let (base, n) = current.rsplit_once('-')?;
+    let n: u32 = n.parse().ok()?;
+    (n < 9).then(|| format!("{base}-{}", n + 1))
+}
+
 /// Find the newest entry in `dir` whose name starts with `prefix` and ends
 /// with `suffix`.
 fn find_newest(dir: &Path, suffix: &str, prefix: &str) -> Result<PathBuf> {
@@ -1080,6 +1097,20 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn next_seed_ppa_name_walks_the_fallback_sequence() {
+        assert_eq!(
+            next_seed_ppa_name("rustc-1.97-jammy-stage0").as_deref(),
+            Some("rustc-1.97-jammy-stage0-2")
+        );
+        assert_eq!(
+            next_seed_ppa_name("rustc-1.97-jammy-stage0-2").as_deref(),
+            Some("rustc-1.97-jammy-stage0-3")
+        );
+        assert_eq!(next_seed_ppa_name("rustc-1.97-jammy-stage0-9"), None);
+        assert_eq!(next_seed_ppa_name("rustc-1.97-jammy"), None);
     }
 
     #[test]

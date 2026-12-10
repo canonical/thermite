@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use crate::error::Result;
+use crate::error::{Result, ThermiteError};
 use crate::shell::run_command;
 use crate::types::package_version::strip_ppa_suffix;
 
@@ -146,16 +146,34 @@ pub fn base_version_already_in_ppa(base_version: &str, existing_versions: &[Stri
         .any(|v| strip_ppa_suffix(v).0 == base_clean)
 }
 
+/// Whether `dput` output indicates Launchpad rejected the upload.
+pub fn is_rejection(stdout: &str, stderr: &str) -> bool {
+    stdout.to_lowercase().contains("reject") || stderr.to_lowercase().contains("reject")
+}
+
 /// Upload a source package `.changes` file to a PPA using `dput`.
+///
+/// Launchpad rejection responses are surfaced as errors even when `dput`
+/// itself exits zero, so callers can react to rejections (e.g. a tarball
+/// filename that already exists in the PPA with different contents) instead
+/// of assuming the upload succeeded.
 pub async fn dput_to_ppa(ppa_path: &str, changes_file: &Path) -> Result<()> {
     let changes_str = changes_file.to_string_lossy().to_string();
-    run_command(
+    let output = run_command(
         "dput",
         &[&format!("ppa:{ppa_path}"), &changes_str],
         Path::new("."),
         &[],
     )
     .await?;
+    if is_rejection(&output.stdout, &output.stderr) {
+        return Err(ThermiteError::CommandFailed {
+            cmd: "dput".to_owned(),
+            code: 0,
+            stdout: output.stdout,
+            stderr: format!("Launchpad rejected the upload:\n{}", output.stderr),
+        });
+    }
     Ok(())
 }
 
@@ -224,6 +242,17 @@ mod tests {
             "ppa:rust-toolchain/staging,ppa:jdoe/rustc-1.92-jammy-stage0"
         );
         assert_eq!(ppa_dependencies_arg(&[]), "");
+    }
+
+    #[test]
+    fn is_rejection_detects_launchpad_rejections() {
+        assert!(is_rejection(
+            "Rejected:\nFile foo.orig.tar.xz already exists in ppa, but uploaded version has different contents.",
+            ""
+        ));
+        assert!(is_rejection("", "dput: upload rejected by server"));
+        assert!(!is_rejection("Dput succeeded", ""));
+        assert!(!is_rejection("", ""));
     }
 
     #[test]
