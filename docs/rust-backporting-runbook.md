@@ -1701,6 +1701,38 @@ or `dpkg-source -b` fails with "unrepresentable changes to source":
 rm -rf build
 ```
 
+Note that the rule's `make clean` also runs `dh_clean`, which deletes editor
+and backup files (`*.bak`, `*.orig`, `*.rej`, `*~`, ...) from the whole tree —
+including upstream test fixtures such as LLVM's `*.ll.bak` files that the orig
+tarball contains. Restore the tracked ones before building the source package,
+or `dpkg-source -b` aborts with "unexpected upstream changes":
+
+```shell
+git ls-files -z '*.bak' '*.orig' '*.rej' '*~' | xargs -0 -r git restore --
+```
+
+The rule's per-architecture downloads are also silently broken on newer dpkg:
+`/usr/share/dpkg/architecture.mk` exports every `DEB_*` variable, and
+`dpkg-architecture` gives those environment variables precedence over its
+`-a <arch>` flag, so `debian/architecture-test.mk` always reports the *build*
+architecture and the tarball ends up containing x86_64 binaries only. Run the
+rule with the `DEB_*` variables exported empty (dpkg-architecture ignores
+empty values), and verify the resulting tarball bundles a toolchain for every
+architecture — on the Launchpad builder, a missing architecture fails with
+"no cargo executable found at /bin/cargo":
+
+```shell
+for m in BUILD HOST TARGET; do
+  for v in ARCH ARCH_ABI ARCH_LIBC ARCH_OS ARCH_CPU ARCH_BITS ARCH_ENDIAN \
+           GNU_CPU GNU_SYSTEM GNU_TYPE MULTIARCH RUST_TYPE; do
+    export "DEB_${m}_${v}="
+  done
+done
+debian/rules source_orig-stage0
+tar -tf ../rustc-<X.Y>_<X.Y.Z>+dfsg~<release_number>~stage0.orig-stage0.tar.xz \
+  | grep -c 'tar.xz$'   # expect 21: 3 toolchain tarballs x 7 architectures
+```
+
 > **Pre-condition:** `RUST_BOOTSTRAP_DIR` must point to a local toolchain at version `<X.Y.Z>`.  
 > **On failure:** If the rule cannot download binaries, check network access and that the
 > upstream release exists at `https://static.rust-lang.org/dist/`.

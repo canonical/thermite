@@ -306,9 +306,16 @@ at a nonexistent bootstrap source.
 4. `vendor::rustup_install_toolchain(rust_ver)` — the stage0 rule uses the local
    toolchain's `rustfmt`/`cargo`, which must match the packaged version.
 5. `stage0::generate_stage0_tarball()` — run
-   `RUST_BOOTSTRAP_DIR=<toolchain> debian/rules source_orig-stage0` in the seed
-   tree (downloads pre-built compilers for all supported architectures, slow),
-   then rename `rustc_<upstream>.orig-stage0.tar.xz` to
+   `RUST_BOOTSTRAP_DIR=<toolchain> debian/rules source_orig-stage0` in the
+   seed tree (downloads pre-built compilers for all supported architectures,
+   slow), with every exported `DEB_*` variable set empty: dpkg's
+   `architecture.mk` exports them and dpkg-architecture gives the environment
+   precedence over `-a`, which otherwise silently reduces the per-architecture
+   downloads to the build architecture only (x86_64-only tarball → "no cargo
+   executable found at /bin/cargo" on every other Launchpad builder). The
+   rule output is then verified with `verify_stage0_tarball_arches()` to
+   contain a toolchain for all 7 architectures before anything is uploaded,
+   and the tarball is renamed from `rustc_<upstream>.orig-stage0.tar.xz` to
    `rustc-<X.Y>_<upstream~stage0>.orig-stage0.tar.xz`.
 6. `stage0::clean_rule_artifacts()` — remove the rule's `build/` leftovers
    (rustbuild's `build/cache -> ../stage0` symlink and the extracted toolchain
@@ -316,7 +323,12 @@ at a nonexistent bootstrap source.
    matches the `orig-stage0` component tarball. This is the official docs'
    "clean up any modified files, with the exception of the stage0 directory"
    step; leaving `build/` in place makes `dpkg-source -b` fail with
-   "unrepresentable changes to source".
+   "unrepresentable changes to source". The rule's `make clean` also lets
+   `dh_clean` delete editor/backup files (`*.bak`, `*.orig`, ...) that
+   upstream ships and the orig tarball contains; `restore_dh_clean_deletions()`
+   copies the git-tracked ones back from the prepared tree (untracked junk
+   stays deleted), or `dpkg-source -b` aborts with "unexpected upstream
+   changes".
 7. `stage0::apply_seed_edits()` — comment out in the seed tree only:
    - `debian/control`: the `dh-cargo` build-dependency and the
      `cargo-<X.Y_old> | cargo-<X.Y>` / `rustc-<X.Y_old> | rustc-<X.Y>`

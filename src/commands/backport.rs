@@ -2062,6 +2062,12 @@ async fn run_stage0_seed_build(
     // changes.
     stage0::clean_rule_artifacts(&seed_repo)?;
 
+    // The rule's `make clean` also lets dh_clean delete editor/backup files
+    // (*.bak, *.orig, ...) that upstream ships and the orig tarball contains;
+    // restore the tracked ones or dpkg-source -b aborts with "unexpected
+    // upstream changes".
+    stage0::restore_dh_clean_deletions(repo_dir, &seed_repo).await?;
+
     stage0::apply_seed_edits(&seed_repo).await?;
 
     build::quilt_pop_all(&seed_repo).await?;
