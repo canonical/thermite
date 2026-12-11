@@ -1488,7 +1488,6 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
             }
         }
         1 => {
-            phase8_ppa_build = true;
             println!("  Building in the personal PPA instead of locally with sbuild.");
             if !ensure_personal_ppa(
                 params,
@@ -1502,6 +1501,7 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                 println!("Aborted.");
                 return Ok(());
             }
+            let mut ppa_build_complete = false;
             'ppa_build: loop {
                 match upload_to_personal_ppa(
                     params,
@@ -1552,13 +1552,21 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                     ],
                     0,
                 ) {
-                    0 => break 'ppa_build,
+                    0 => {
+                        ppa_build_complete = true;
+                        break 'ppa_build;
+                    }
                     1 => continue 'ppa_build,
                     _ => {
                         println!("Aborted.");
                         return Ok(());
                     }
                 }
+            }
+            // Only a confirmed-complete PPA build lets Phase 11 skip its own:
+            // a skipped-despite-failure run must still upload and verify there.
+            if ppa_build_complete {
+                phase8_ppa_build = true;
             }
         }
         2 => {
