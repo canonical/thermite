@@ -1,4 +1,5 @@
 use std::io::{self, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use dialoguer::{Input, Select, theme::ColorfulTheme};
 
@@ -21,6 +22,31 @@ fn is_tty() -> bool {
 /// - interactive prompts must not touch the terminal.
 fn is_tui() -> bool {
     shell::is_sink_active()
+}
+
+/// Returns `true` when interactive prompts can actually be answered.
+///
+/// False when stdout is not a terminal (piped, CI, an agent driving thermite
+/// through a captured shell) or when the TUI owns the terminal. Callers that
+/// need an answer must fail with
+/// [`crate::error::ThermiteError::MissingParameter`] instead of silently
+/// accepting dialoguer's non-interactive fallbacks.
+pub fn is_interactive() -> bool {
+    is_tty() && !is_tui()
+}
+
+/// Global `--yes` flag: approve irreversible ("sink") operations without
+/// asking.
+static AUTO_APPROVE: AtomicBool = AtomicBool::new(false);
+
+/// Set the process-wide auto-approve flag (from `--yes` / `-y`).
+pub fn set_auto_approve(yes: bool) {
+    AUTO_APPROVE.store(yes, Ordering::Relaxed);
+}
+
+/// Whether `--yes` was passed.
+pub fn auto_approve() -> bool {
+    AUTO_APPROVE.load(Ordering::Relaxed)
 }
 
 /// Print a formatted phase header banner to stdout.
@@ -60,7 +86,7 @@ pub fn print_phase_banner(title: &str) {
 /// the visual style of [`print_info_box`] so it reads as a natural peer of
 /// "About this phase" without needing box-drawing characters.
 ///
-/// Call this after [`crate::commands::backport::print_phase_explanation`] and before the parameters box
+/// Call this after [`crate::commands::backport::phases::print_phase_explanation`] and before the parameters box
 /// so the user sees every check result before being asked to confirm.
 pub fn print_tool_checks(checks: &[(&str, bool)]) {
     if is_tty() && !is_tui() {
@@ -294,6 +320,10 @@ pub fn confirm_sink(dry_run: bool, description: &str, target_lines: &[&str]) -> 
     let mut lines: Vec<&str> = target_lines.to_vec();
     lines.extend_from_slice(&["", "This operation cannot be automatically reversed."]);
     print_info_box(&title, &lines);
+    if AUTO_APPROVE.load(Ordering::Relaxed) {
+        shell::out_line("  --yes given: proceeding.");
+        return true;
+    }
     prompt_yes_no("Proceed with this irreversible operation?")
 }
 

@@ -63,6 +63,21 @@ pub enum ThermiteError {
     #[error("invalid backport releases: {0}")]
     InvalidBackportReleases(String),
 
+    /// A required parameter could not be resolved: it was not given on the
+    /// command line, absent from the session state, not inferable from the
+    /// repository, and (in non-interactive mode) could not be prompted for.
+    #[error("missing required parameter: {name}{hint}")]
+    MissingParameter {
+        /// The CLI flag that supplies the parameter (e.g. `-u/--rust-version`).
+        name: String,
+        /// Extra guidance, including a leading newline when non-empty.
+        hint: String,
+    },
+
+    /// The step-by-step workflow state could not be read or is inconsistent.
+    #[error("backport workflow state error: {0}")]
+    WorkflowState(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 
