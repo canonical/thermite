@@ -343,12 +343,16 @@ at a nonexistent bootstrap source.
    (`launchpad::ppa_exists()`; created on demand via `ppa::create_ppa` with the
    `security` pocket, so the pocket is set before the first upload) and upload
    (`ppa::dput_to_ppa`); both honour `--dry-run`. A failed `ppa create` does
-   not abort — the upload is the real gate. `dput_to_ppa` also fails when
-   Launchpad rejects the upload (even when `dput` exits zero). On a rejection
-   because a same-named tarball already exists with different contents —
-   tarball filenames come from the version string, so a regenerated stage0
-   tarball can never re-enter the PPA that received the previous contents —
-   thermite offers the next seed PPA in the fallback sequence
+   not abort — the upload is the real gate. dput exiting zero only means the
+   files reached the upload queue: Launchpad accepts or rejects the upload
+   asynchronously (a rejected upload never publishes and is reported by email
+   only), so `wait_for_ppa_publication()` polls `launchpad::ppa_source_versions()`
+   for the uploaded version until it appears or the timeout (10 minutes)
+   elapses; a timeout is treated as a rejection. On a rejection — a common
+   cause is a same-named tarball already existing with different contents,
+   because tarball filenames come from the version string, so a regenerated
+   stage0 tarball can never re-enter the PPA that received the previous
+   contents — thermite offers the next seed PPA in the fallback sequence
    (`rustc-<X.Y>-<release>-stage0-2`, `-stage0-3`, ... via
    `stage0::next_seed_ppa_name()`), creates it with the same configuration and
    re-uploads there; every downstream phase uses whichever seed PPA the upload
@@ -420,8 +424,10 @@ backporting guide.
   (all processors are the `ppa create` default), gated by `confirm_sink`; when
   the PPA already exists, `ensure_stage0_dependency()` adds the seed dependency
   via `ppa::add_ppa_dependencies()` (treating "already present" as configured,
-  falling back to a manual prompt on any other failure). A pause before the
-  first upload lets the user verify the Launchpad configuration.
+  falling back to a manual prompt on any other failure) and prints a reminder
+  to verify the Ubuntu dependencies ('Security') and processors on the PPA
+  page — thermite does not inspect or change an existing PPA's pocket. A pause
+  before the first upload lets the user verify the Launchpad configuration.
 - `upload_to_personal_ppa()` — strips any existing `~ppaN`, computes the next free
   `~ppaN` from `launchpad::ppa_source_versions()` (any publication status) plus the
   numbers used earlier in this run, adds the temporary changelog entry
@@ -429,8 +435,10 @@ backporting guide.
   (`build::run_dpkg_buildpackage_source`), locates the `.changes` file via
   `find_changes_file_for(parent_dir, "<pkg>_<version>~ppa<N>")`, and uploads with
   `ppa::dput_to_ppa("<lpuser>/<ppa_name>", changes)` (honours `--dry-run` via
-  `confirm_sink`). The changelog is restored byte-for-byte afterwards — PPA-specific
-  changes are never committed.
+  `confirm_sink`) — then verifies the upload's publication on Launchpad
+  (`wait_for_ppa_publication()`), because dput exits zero on asynchronous
+  rejections and the rejection arrives by email only. The changelog is restored
+  byte-for-byte afterwards — PPA-specific changes are never committed.
 
 ### Phase 12 — Staging PPA Upload (Interactive)
 

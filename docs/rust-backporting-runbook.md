@@ -1301,6 +1301,16 @@ dch -bv "<current_version>~ppa1" --distribution "<release>" "PPA upload"
 
 Increment `~ppa<N>` (e.g. `~ppa2`, `~ppa3`) for each re-upload to the same PPA.
 
+> **Launchpad PPA filenames are immutable.** Tarball filenames come from the
+> version string's upstream component, which the `~ppaN` suffix does not
+> change: a debian/-only fix re-uploads the identical tarball and is accepted,
+> but if the orig or orig-vendor tarball itself must be regenerated with
+> different contents between uploads, every further upload to this PPA is
+> rejected ("File ... already exists in ..., but uploaded version has
+> different contents"). thermite's automatic fallback covers only the stage0
+> seed sequence (§ D.5); for the personal PPA, continue manually in a new PPA
+> and point the remaining phases at it.
+
 #### 3.8.3 Upload to PPA
 
 Clean build artifacts, then build the source package:
@@ -1803,6 +1813,10 @@ The stage0 tarball is large; expect upload and build times to be significantly l
 > build's PPA dependency at the PPA that actually holds the good seed. Also
 > remove dput's `<changes>.ppa.upload` marker before re-uploading the same
 > `.changes` file: dput writes it even for uploads Launchpad rejects.
+> Launchpad rejects uploads asynchronously: dput exits zero with clean output
+> and the rejection arrives only by email, so verify the upload on the PPA
+> page (or via the Launchpad API) before assuming it succeeded — thermite
+> polls for the upload's publication for this reason.
 >
 > **Ensures:** The package builds successfully using the pre-built stage0 binaries. The resulting
 > binary package is the bootstrapping compiler for the second build.

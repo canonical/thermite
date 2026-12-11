@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tracing::info;
 
@@ -1495,7 +1496,6 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
             }
         }
         1 => {
-            phase8_ppa_build = true;
             println!("  Building in the personal PPA instead of locally with sbuild.");
             if !ensure_personal_ppa(
                 params,
@@ -1509,6 +1509,7 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                 println!("Aborted.");
                 return Ok(());
             }
+            let mut ppa_build_complete = false;
             'ppa_build: loop {
                 match upload_to_personal_ppa(
                     params,
@@ -1559,13 +1560,21 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                     ],
                     0,
                 ) {
-                    0 => break 'ppa_build,
+                    0 => {
+                        ppa_build_complete = true;
+                        break 'ppa_build;
+                    }
                     1 => continue 'ppa_build,
                     _ => {
                         println!("Aborted.");
                         return Ok(());
                     }
                 }
+            }
+            // Only a confirmed-complete PPA build lets Phase 11 skip its own:
+            // a skipped-despite-failure run must still upload and verify there.
+            if ppa_build_complete {
+                phase8_ppa_build = true;
             }
         }
         2 => {
@@ -2130,29 +2139,22 @@ async fn run_stage0_seed_build(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // dput refuses to re-upload a `.changes` file it has already uploaded
-    // once (its `.ppa.upload` marker) — and the marker is written even when
-    // Launchpad REJECTS the upload, which is exactly the fallback case. The
-    // marker is a local convenience guard; Launchpad decides acceptance, so
-    // remove it before uploading.
-    let dput_marker = seed_changes.with_extension("ppa.upload");
-    if !params.dry_run && dput_marker.exists() {
-        std::fs::remove_file(&dput_marker)?;
-        println!(
-            "  Removed dput marker {} — a previous upload of this .changes was attempted.",
-            dput_marker.display()
-        );
-    }
-
     // Upload, falling back to the next seed PPA when Launchpad rejects the
     // upload: tarball filenames come from the version string, so a regenerated
     // stage0 tarball (same name, different contents) can never re-enter a PPA
     // that already received the previous contents. The fallback continues in
     // rustc-<X.Y>-<release>-stage0-2, -stage0-3, ...; every downstream phase
     // uses whichever seed PPA the upload actually landed in.
+    //
+    // dput refuses to re-upload a `.changes` file it has already uploaded
+    // once (its `.ppa.upload` marker) — and the marker is written even when
+    // Launchpad REJECTS the upload, which is exactly the fallback case. The
+    // marker is a local convenience guard; Launchpad decides acceptance, so
+    // remove it before every upload attempt.
     let mut upload_ppa_name = seed_ppa_name.clone();
+    let mut create_confirmed = false;
     let uploaded_ppa_name = loop {
-        ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, false).await?;
+        ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, create_confirmed).await?;
         let upload_ppa_ref = format!("{lpuser}/{upload_ppa_name}");
         if !confirm_sink(
             params.dry_run,
@@ -2164,7 +2166,33 @@ async fn run_stage0_seed_build(
         ) {
             break upload_ppa_name;
         }
-        match ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await {
+        ppa::remove_dput_marker(&seed_changes)?;
+        let mut outcome = ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await;
+        if outcome.is_ok() {
+            // dput exiting zero only means the files reached the upload
+            // queue: Launchpad's upload processor accepts or rejects
+            // asynchronously — a rejected upload never publishes, dput's
+            // output stays clean, and the rejection arrives by email only.
+            // Verify the version actually appeared before treating the
+            // upload as successful.
+            let published =
+                wait_for_ppa_publication(lpuser, &upload_ppa_name, &pkg_name, &seed_version)
+                    .await?;
+            if !published {
+                outcome = Err(ThermiteError::CommandFailed {
+                    cmd: "seed upload verification".to_owned(),
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Rejected: {seed_version} was not published to {upload_ppa_ref} \
+                         within {UPLOAD_PROCESSING_TIMEOUT_SECS} s — Launchpad's upload \
+                         processor most likely rejected the upload (check the rejection \
+                         email)."
+                    ),
+                });
+            }
+        }
+        match outcome {
             Ok(()) => {
                 println!("  Uploaded stage0 seed to {upload_ppa_ref}.");
                 break upload_ppa_name;
@@ -2182,9 +2210,10 @@ async fn run_stage0_seed_build(
                     });
                 };
                 if prompt_select(
-                    "A same-named tarball with different contents already exists in this PPA \
-                     (tarball names come from the version string, so a regenerated stage0 \
-                     tarball cannot re-enter it). Create the next seed PPA and upload there?",
+                    "Launchpad rejected the seed upload — a common cause is a same-named \
+                     tarball with different contents already existing in this PPA (tarball \
+                     names come from the version string, so a regenerated stage0 tarball \
+                     cannot re-enter it). Create the next seed PPA and upload there?",
                     &[
                         &format!("Create ppa:{lpuser}/{next} and upload there"),
                         "Abort",
@@ -2196,6 +2225,9 @@ async fn run_stage0_seed_build(
                     return Ok(None);
                 }
                 upload_ppa_name = next;
+                // The fallback prompt approved both creating the next PPA and
+                // uploading there; skip the duplicate creation confirmation.
+                create_confirmed = true;
             }
             Err(e) => return Err(e),
         }
@@ -2262,7 +2294,7 @@ async fn ensure_seed_ppa_exists(
         println!("  Seed PPA {ppa_ref} already exists on Launchpad.");
         return Ok(());
     }
-    if create_confirmed && !params.dry_run
+    if (create_confirmed && !params.dry_run)
         || confirm_sink(
             params.dry_run,
             "Create stage0 seed PPA",
@@ -2432,6 +2464,53 @@ async fn run_interactive_local_build(
     }
 }
 
+/// Launchpad's upload processor accepts or rejects an upload asynchronously
+/// after dput queues the files, and the stage0 tarball is multi-GB — give it
+/// enough time to checksum before concluding a rejection.
+const UPLOAD_PROCESSING_TIMEOUT_SECS: u64 = 600;
+const UPLOAD_PROCESSING_POLL_SECS: u64 = 20;
+
+/// Wait until `version` of `pkg_name` shows up in the PPA `lpuser/ppa_name`,
+/// or the timeout elapses.
+///
+/// dput exiting zero only means the files reached the upload queue:
+/// Launchpad's upload processor accepts or rejects the package
+/// asynchronously, and a rejected upload never creates a publication — dput's
+/// output stays clean and the rejection arrives by email only. Polling for
+/// the version's appearance closes that gap: an accepted upload shows up as
+/// Pending (then Published) within minutes, a rejected one never appears.
+///
+/// Returns `true` when the version appeared.
+///
+/// # Errors
+///
+/// Propagates Launchpad query errors.
+async fn wait_for_ppa_publication(
+    lpuser: &str,
+    ppa_name: &str,
+    pkg_name: &str,
+    version: &str,
+) -> Result<bool> {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(UPLOAD_PROCESSING_TIMEOUT_SECS);
+    let mut elapsed: u64 = 0;
+    loop {
+        let existing = launchpad::ppa_source_versions(lpuser, ppa_name, pkg_name).await?;
+        if existing.iter().any(|v| v == version) {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        println!(
+            "  Waiting for Launchpad to process the upload ({elapsed}s elapsed, \
+             timeout {UPLOAD_PROCESSING_TIMEOUT_SECS}s)..."
+        );
+        tokio::time::sleep(Duration::from_secs(UPLOAD_PROCESSING_POLL_SECS)).await;
+        elapsed += UPLOAD_PROCESSING_POLL_SECS;
+    }
+}
+
 /// The PPA dependencies a personal backport PPA needs.
 ///
 /// The staging PPA provides the bootstrap compiler; the stage0 seed PPA is
@@ -2526,9 +2605,10 @@ async fn ensure_stage0_dependency(
 /// The PPA is configured at creation time via `ppa-dev-tools`: the `security`
 /// pocket (backports target the security pocket) and the PPA dependencies
 /// that supply the bootstrap compiler — the staging PPA, plus the stage0 seed
-/// PPA when the run used `--stage0`. When the PPA already exists, only the
-/// stage0 seed dependency is ensured: a PPA configured outside this run may
-/// be missing it.
+/// PPA when the run used `--stage0`. When the PPA already exists, the stage0
+/// seed dependency is ensured and the user is reminded to verify the pocket
+/// and processors: a PPA configured outside this run may be missing them,
+/// and thermite does not inspect or change an existing PPA's configuration.
 ///
 /// Returns `Ok(true)` to continue, `Ok(false)` when the user aborts.
 ///
@@ -2566,6 +2646,11 @@ async fn ensure_personal_ppa(
     if ppa_exists {
         println!("  PPA {ppa_ref} already exists on Launchpad.");
         println!("  PPA page: https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
+        // thermite configures a PPA it creates itself; an existing PPA's
+        // pocket and processors are not inspected or changed — remind the
+        // user what a backport build needs.
+        println!("  Verify this PPA on the Launchpad page — a backport needs Ubuntu");
+        println!("  dependencies 'Security' (the security pocket) and all processors.");
         return ensure_stage0_dependency(params, &ppa_ref, stage0_seed_ppa).await;
     }
 
@@ -2634,8 +2719,9 @@ async fn ensure_personal_ppa(
 /// # Errors
 ///
 /// Propagates any failure from the quilt/artifact cleanup, the changelog
-/// edit, `dpkg-buildpackage -S`, the `.changes` lookup, or `dput`. The
-/// changelog restore runs before the error is returned.
+/// edit, `dpkg-buildpackage -S`, the `.changes` lookup, the dput marker
+/// cleanup, or `dput`. The changelog restore runs before the error is
+/// returned.
 #[allow(
     clippy::too_many_arguments,
     reason = "a private workflow helper mirroring run_stage0_seed_build's parameter style"
@@ -2709,7 +2795,27 @@ async fn upload_to_personal_ppa(
                 &format!("  Version: {base_version}~ppa{ppa_n}"),
             ],
         ) {
+            // dput writes the marker even when Launchpad rejects the upload
+            // (dput exits zero), so a fix-and-re-upload retry of the same
+            // version would otherwise be refused before reaching Launchpad.
+            ppa::remove_dput_marker(&changes_file)?;
             ppa::dput_to_ppa(&ppa_ref, &changes_file).await?;
+            // dput exiting zero only means the files reached the upload
+            // queue — verify Launchpad actually accepted the upload (a
+            // rejected upload never publishes and is only reported by email).
+            let ppa_version = format!("{base_version}~ppa{ppa_n}");
+            if !wait_for_ppa_publication(lpuser, ppa_name, pkg_name, &ppa_version).await? {
+                return Err(ThermiteError::CommandFailed {
+                    cmd: "personal PPA upload verification".to_owned(),
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Rejected: {ppa_version} was not published to {ppa_ref} within \
+                         {UPLOAD_PROCESSING_TIMEOUT_SECS} s — Launchpad's upload processor \
+                         most likely rejected the upload (check the rejection email)."
+                    ),
+                });
+            }
         }
         Ok(())
     }
