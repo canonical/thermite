@@ -2520,9 +2520,10 @@ async fn ensure_stage0_dependency(
 /// The PPA is configured at creation time via `ppa-dev-tools`: the `security`
 /// pocket (backports target the security pocket) and the PPA dependencies
 /// that supply the bootstrap compiler — the staging PPA, plus the stage0 seed
-/// PPA when the run used `--stage0`. When the PPA already exists, only the
-/// stage0 seed dependency is ensured: a PPA configured outside this run may
-/// be missing it.
+/// PPA when the run used `--stage0`. When the PPA already exists, the stage0
+/// seed dependency is ensured and the user is reminded to verify the pocket
+/// and processors: a PPA configured outside this run may be missing them,
+/// and thermite does not inspect or change an existing PPA's configuration.
 ///
 /// Returns `Ok(true)` to continue, `Ok(false)` when the user aborts.
 ///
@@ -2560,6 +2561,11 @@ async fn ensure_personal_ppa(
     if ppa_exists {
         println!("  PPA {ppa_ref} already exists on Launchpad.");
         println!("  PPA page: https://launchpad.net/~{lpuser}/+archive/ubuntu/{ppa_name}");
+        // thermite configures a PPA it creates itself; an existing PPA's
+        // pocket and processors are not inspected or changed — remind the
+        // user what a backport build needs.
+        println!("  Verify this PPA on the Launchpad page — a backport needs Ubuntu");
+        println!("  dependencies 'Security' (the security pocket) and all processors.");
         return ensure_stage0_dependency(params, &ppa_ref, stage0_seed_ppa).await;
     }
 

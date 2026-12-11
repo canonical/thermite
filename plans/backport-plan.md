@@ -420,8 +420,10 @@ backporting guide.
   (all processors are the `ppa create` default), gated by `confirm_sink`; when
   the PPA already exists, `ensure_stage0_dependency()` adds the seed dependency
   via `ppa::add_ppa_dependencies()` (treating "already present" as configured,
-  falling back to a manual prompt on any other failure). A pause before the
-  first upload lets the user verify the Launchpad configuration.
+  falling back to a manual prompt on any other failure) and prints a reminder
+  to verify the Ubuntu dependencies ('Security') and processors on the PPA
+  page — thermite does not inspect or change an existing PPA's pocket. A pause
+  before the first upload lets the user verify the Launchpad configuration.
 - `upload_to_personal_ppa()` — strips any existing `~ppaN`, computes the next free
   `~ppaN` from `launchpad::ppa_source_versions()` (any publication status) plus the
   numbers used earlier in this run, adds the temporary changelog entry
