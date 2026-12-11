@@ -2620,8 +2620,9 @@ async fn ensure_personal_ppa(
 /// # Errors
 ///
 /// Propagates any failure from the quilt/artifact cleanup, the changelog
-/// edit, `dpkg-buildpackage -S`, the `.changes` lookup, or `dput`. The
-/// changelog restore runs before the error is returned.
+/// edit, `dpkg-buildpackage -S`, the `.changes` lookup, the dput marker
+/// cleanup, or `dput`. The changelog restore runs before the error is
+/// returned.
 #[allow(
     clippy::too_many_arguments,
     reason = "a private workflow helper mirroring run_stage0_seed_build's parameter style"
@@ -2695,6 +2696,10 @@ async fn upload_to_personal_ppa(
                 &format!("  Version: {base_version}~ppa{ppa_n}"),
             ],
         ) {
+            // dput writes the marker even when Launchpad rejects the upload
+            // (dput exits zero), so a fix-and-re-upload retry of the same
+            // version would otherwise be refused before reaching Launchpad.
+            ppa::remove_dput_marker(&changes_file)?;
             ppa::dput_to_ppa(&ppa_ref, &changes_file).await?;
         }
         Ok(())
