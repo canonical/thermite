@@ -617,33 +617,40 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
     // the branch was created), `git fetch --all` and the source-branch checkout
     // add no value — the branch is already local and we just need to switch to
     // it to resume. The fetch can be slow on poor connections, so it is
-    // skipped in this case.
+    // skipped in this case. When the branch is also the current one there is
+    // nothing to do at all: continue without prompting.
     if git::branch_exists(repo_dir, &target_branch).await? {
-        print_info_box(
-            &format!("Branch '{target_branch}' already exists"),
-            &[
-                "A previous run may have been interrupted after this branch was created.",
-                "",
-                &format!("Switching to '{target_branch}' and continuing from where it left off."),
-                "Skipping 'git fetch --all' since the branch is already local.",
-                &format!("To start fresh instead, exit and run: git branch -D {target_branch}"),
-            ],
-        );
-        if prompt_select(
-            &format!("Switch to '{target_branch}' and continue?"),
-            &["Switch and continue", "Abort"],
-            0,
-        ) != 0
-        {
-            println!(
-                "\n  Aborted. Delete the branch with \
-                 'git branch -D {target_branch}' then rerun."
+        if git::current_branch(repo_dir).await? == target_branch {
+            println!("  Branch '{target_branch}' already exists and is checked out; continuing.");
+        } else {
+            print_info_box(
+                &format!("Branch '{target_branch}' already exists"),
+                &[
+                    "A previous run may have been interrupted after this branch was created.",
+                    "",
+                    &format!(
+                        "Switching to '{target_branch}' and continuing from where it left off."
+                    ),
+                    "Skipping 'git fetch --all' since the branch is already local.",
+                    &format!("To start fresh instead, exit and run: git branch -D {target_branch}"),
+                ],
             );
-            return Ok(());
+            if prompt_select(
+                &format!("Switch to '{target_branch}' and continue?"),
+                &["Switch and continue", "Abort"],
+                0,
+            ) != 0
+            {
+                println!(
+                    "\n  Aborted. Delete the branch with \
+                     'git branch -D {target_branch}' then rerun."
+                );
+                return Ok(());
+            }
+            info!("switching to existing branch {target_branch}");
+            git::checkout_branch(repo_dir, &target_branch).await?;
+            println!("  Switched to existing branch '{target_branch}'.");
         }
-        info!("switching to existing branch {target_branch}");
-        git::checkout_branch(repo_dir, &target_branch).await?;
-        println!("  Switched to existing branch '{target_branch}'.");
     } else {
         // Target branch does not exist — fetch the latest state and create it
         // from the source branch.

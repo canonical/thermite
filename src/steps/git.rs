@@ -61,6 +61,13 @@ pub async fn remote_branch_exists(repo_dir: &Path, remote: &str, branch: &str) -
     Ok(!output.stdout.trim().is_empty())
 }
 
+/// Returns the name of the currently checked-out branch, or an empty string
+/// when HEAD is detached.
+pub async fn current_branch(repo_dir: &Path) -> Result<String> {
+    let output = run_command("git", &["branch", "--show-current"], repo_dir, &[]).await?;
+    Ok(output.stdout.trim().to_string())
+}
+
 /// Check out an existing branch.
 pub async fn checkout_branch(repo_dir: &Path, branch: &str) -> Result<()> {
     run_command("git", &["checkout", branch], repo_dir, &[]).await?;
@@ -262,6 +269,47 @@ mod tests {
         let file = repo_dir.join("debian/changelog");
         let relative = file.strip_prefix(&repo_dir).unwrap();
         assert_eq!(relative, std::path::Path::new("debian/changelog"));
+    }
+
+    /// `current_branch` must report the checked-out branch name.
+    #[tokio::test]
+    async fn current_branch_reports_checked_out_branch() {
+        use std::fs;
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-current-branch-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        fs::create_dir_all(&tmp).unwrap();
+        let work = tmp.join("work");
+        fs::create_dir_all(&work).unwrap();
+
+        async fn git(args: &[&str], cwd: &std::path::Path) -> crate::shell::CommandOutput {
+            run_command("git", args, cwd, &[]).await.unwrap()
+        }
+        // Repo-local identity and signing override so test commits never
+        // require a signing agent (see the AGENTS.md 1Password gotcha).
+        git(&["init"], &work).await;
+        git(&["config", "user.email", "t@t"], &work).await;
+        git(&["config", "user.name", "t"], &work).await;
+        git(&["config", "commit.gpgsign", "false"], &work).await;
+
+        fs::write(work.join("file.txt"), "x").unwrap();
+        git(&["add", "file.txt"], &work).await;
+        git(&["commit", "-m", "init"], &work).await;
+
+        create_branch(&work, "noble-1.85").await.unwrap();
+        checkout_branch(&work, "noble-1.85").await.unwrap();
+
+        assert_eq!(
+            current_branch(&work).await.unwrap(),
+            "noble-1.85",
+            "current_branch must report the checked-out branch"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 
     /// `remote_branch_exists` must report `true` for a branch that exists on the
