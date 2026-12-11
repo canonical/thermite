@@ -4,15 +4,15 @@ use clap::{ArgAction, Args, Parser, Subcommand};
 use tracing_subscriber::EnvFilter;
 
 use thermite::cache;
+use thermite::commands::backport::state::BackportStep;
+use thermite::commands::resolve::{self, BackportFlags};
 use thermite::commands::tarball::TarballTarget;
 #[cfg(feature = "tui")]
 use thermite::commands::tui;
-use thermite::commands::{backport, tarball, update, version};
+use thermite::commands::{backport, build, lintian, ppa, tarball, update, version};
 use thermite::error::{Result, ThermiteError};
 use thermite::shell;
-use thermite::types::params::{
-    BackportParams, CacheMode, TarballAction, TarballParams, UpdateParams,
-};
+use thermite::types::params::{CacheMode, TarballAction, TarballParams, UpdateParams};
 
 /// thermite — Ubuntu Rust toolchain packaging tool.
 #[derive(Debug, Parser)]
@@ -36,6 +36,11 @@ struct Cli {
         default_value = "on"
     )]
     cache: CacheMode,
+
+    /// Approve irreversible operations (PPA creation, `dput`, `git push`)
+    /// without asking. Required for those steps when stdin is not a terminal.
+    #[arg(short = 'y', long, global = true)]
+    yes: bool,
 
     #[command(subcommand)]
     command: Commands,
@@ -76,51 +81,97 @@ enum Commands {
     },
 
     /// Backport an existing Rust toolchain package to an older Ubuntu release.
+    ///
+    /// With no subcommand this runs the full interactive workflow. Use
+    /// `start`/`next` to step through it, or any step name (`stage0`,
+    /// `staging`, `compat`, …) to run just that step.
+    #[command(args_conflicts_with_subcommands = true)]
     Backport {
-        /// Full Rust version to backport, in X.Y.Z format (e.g. 1.85.0).
-        #[arg(short = 'u', long)]
-        rust_version: String,
+        #[command(subcommand)]
+        command: Option<Box<BackportCommands>>,
 
-        /// Ubuntu release to backport FROM (e.g. noble, or 'devel' for the
-        /// current Ubuntu development release).
-        #[arg(short = 's', long)]
-        source_release: String,
+        #[command(flatten)]
+        args: BackportArgs,
+    },
 
-        /// Ubuntu release to backport TO (e.g. jammy).
+    /// Build the package locally with sbuild.
+    Build {
+        /// Target Ubuntu release adjective (inferred from debian/changelog
+        /// when omitted).
         #[arg(short = 'r', long)]
-        release: String,
+        release: Option<String>,
 
-        /// Launchpad username (also used as personal Git remote name).
-        #[arg(short = 'l', long)]
-        lpuser: String,
+        /// Additional PPA to add as an sbuild repository (owner/name).
+        /// Repeatable.
+        #[arg(long)]
+        extra_ppa: Vec<String>,
 
-        /// Launchpad bug ID number for this backport (digits only).
-        /// Omit for proactive backports that have no associated bug.
-        #[arg(short = 'b', long)]
-        lp_bug_number: Option<String>,
+        /// Do not add the default staging (and stage0 seed) repositories.
+        #[arg(long)]
+        no_extra_ppas: bool,
 
-        /// Local Git remote name for the Foundations rustc repository.
-        #[arg(short = 'g', long, default_value = "foundations")]
-        git_remote: String,
+        /// Stage0 seed PPA providing the bootstrap compiler (owner/name).
+        #[arg(long)]
+        stage0_ppa: Option<String>,
+
+        /// After an interactive build failure, offer to retry.
+        #[arg(long)]
+        retry: bool,
 
         /// Path to the root of the Debian source package (defaults to the
         /// current working directory).
         #[arg(short = 'd', long)]
         repo_dir: Option<PathBuf>,
+    },
 
-        /// Perform a dry run: skip all hard-to-revert operations (remote git
-        /// push, PPA creation, dput uploads) and print what each would have
-        /// done instead. All local operations (sbuild, lintian, etc.) still
-        /// run normally.
+    /// Build the installable source package (dpkg-buildpackage -S).
+    Source {
+        /// Skip the quilt reset and artifact cleanup before building.
+        #[arg(long)]
+        no_clean: bool,
+
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Run lintian over the source package.
+    Lintian {
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Upload a `~ppaN` development build to your personal Launchpad PPA.
+    Ppa {
+        /// Launchpad username (defaults to $LPUSER or the active session).
+        #[arg(short = 'l', long)]
+        lpuser: Option<String>,
+
+        /// Target Ubuntu release adjective (inferred from debian/changelog
+        /// when omitted).
+        #[arg(short = 'r', long)]
+        release: Option<String>,
+
+        /// PPA name under your Launchpad user (defaults to
+        /// `rustc-X.Y-<release>`).
+        #[arg(long)]
+        ppa_name: Option<String>,
+
+        /// Stage0 seed PPA providing the bootstrap compiler (owner/name).
+        #[arg(long)]
+        stage0_ppa: Option<String>,
+
+        /// Print what would be uploaded without creating the PPA or uploading.
         #[arg(long)]
         dry_run: bool,
 
-        /// Bootstrap without rustc-(N-1) in the target release: build the
-        /// package once with upstream pre-built stage0 binaries in a
-        /// dedicated personal PPA ("the seed build"), then bootstrap the real
-        /// build from it. See the backport runbook Appendix D.
-        #[arg(long)]
-        stage0: bool,
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
     },
 
     /// Parse, explain, format, or bump Ubuntu rustc package version strings.
@@ -149,6 +200,172 @@ enum Commands {
         #[arg(short, long, value_enum, default_value = None)]
         style: Option<TuiStyleArg>,
     },
+}
+
+/// Progressive backport parameters.
+///
+/// Every value is optional: missing values are inferred from an active
+/// workflow, the repository, `$LPUSER`, or an interactive prompt.
+#[derive(Debug, Default, Clone, Args)]
+struct BackportArgs {
+    /// Full Rust version to backport, in X.Y.Z format (e.g. 1.85.0).
+    #[arg(short = 'u', long)]
+    rust_version: Option<String>,
+
+    /// Ubuntu release to backport FROM (e.g. noble, or 'devel' for the
+    /// current Ubuntu development release).
+    #[arg(short = 's', long)]
+    source_release: Option<String>,
+
+    /// Ubuntu release to backport TO (e.g. jammy).
+    #[arg(short = 'r', long)]
+    release: Option<String>,
+
+    /// Launchpad username (also used as personal Git remote name).
+    #[arg(short = 'l', long)]
+    lpuser: Option<String>,
+
+    /// Launchpad bug ID number for this backport (digits only).
+    /// Omit for proactive backports that have no associated bug.
+    #[arg(short = 'b', long)]
+    lp_bug_number: Option<String>,
+
+    /// Local Git remote name for the Foundations rustc repository.
+    #[arg(short = 'g', long)]
+    git_remote: Option<String>,
+
+    /// Path to the root of the Debian source package (defaults to the
+    /// current working directory).
+    #[arg(short = 'd', long)]
+    repo_dir: Option<PathBuf>,
+
+    /// Perform a dry run: skip all hard-to-revert operations (remote git
+    /// push, PPA creation, dput uploads) and print what each would have
+    /// done instead. All local operations (sbuild, lintian, etc.) still
+    /// run normally.
+    #[arg(long)]
+    dry_run: bool,
+
+    /// Bootstrap without rustc-(N-1) in the target release: build the
+    /// package once with upstream pre-built stage0 binaries in a
+    /// dedicated personal PPA ("the seed build"), then bootstrap the real
+    /// build from it. See the backport runbook Appendix D.
+    #[arg(long)]
+    stage0: bool,
+
+    /// Dedicated stage0 seed PPA name (under your Launchpad user).
+    /// Defaults to `rustc-X.Y-<release>-stage0`.
+    #[arg(long)]
+    stage0_ppa: Option<String>,
+}
+
+impl BackportArgs {
+    fn flags(&self) -> BackportFlags {
+        BackportFlags {
+            rust_version: self.rust_version.clone(),
+            source_release: self.source_release.clone(),
+            release: self.release.clone(),
+            lpuser: self.lpuser.clone(),
+            git_remote: self.git_remote.clone(),
+            lp_bug_number: self.lp_bug_number.clone(),
+            stage0: self.stage0,
+            stage0_ppa: self.stage0_ppa.clone(),
+            dry_run: self.dry_run,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum BackportCommands {
+    /// Run the full interactive backport workflow (the default).
+    Run(BackportArgs),
+
+    /// Start a step-by-step workflow: resolve parameters and write state.
+    Start(BackportArgs),
+
+    /// Run the next step of the active workflow.
+    #[command(alias = "continue")]
+    Next {
+        /// Keep running automated steps until one needs the user.
+        #[arg(long)]
+        until_pause: bool,
+
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Show the active workflow's progress.
+    Status {
+        /// Output the state file as JSON.
+        #[arg(long)]
+        json: bool,
+
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Skip the current step.
+    Skip {
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Discard the active workflow state (the branch and files stay).
+    Abort {
+        /// Path to the root of the Debian source package (defaults to the
+        /// current working directory).
+        #[arg(short = 'd', long)]
+        repo_dir: Option<PathBuf>,
+    },
+
+    /// Create or switch to the `<release>-X.Y` branch.
+    Branch(BackportArgs),
+
+    /// Write and commit the backport changelog entry.
+    Changelog(BackportArgs),
+
+    /// Run the compatibility checks against the target release.
+    Compat {
+        #[command(flatten)]
+        args: BackportArgs,
+
+        /// Apply the dh-cargo compatibility quick-fix automatically when it
+        /// applies, instead of only offering it.
+        #[arg(long)]
+        apply_dh_cargo_fix: bool,
+
+        /// Print the check results as JSON.
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Remove the autopkgtest self-build test and commit.
+    DisableSelfBuild(BackportArgs),
+
+    /// Build the stage0 seed package and upload it to its PPA.
+    Stage0(BackportArgs),
+
+    /// Finalize the changelog and upload to ppa:rust-toolchain/staging.
+    Staging {
+        #[command(flatten)]
+        args: BackportArgs,
+
+        /// Skip the `dch -r` editor and upload the current changelog entry.
+        #[arg(long)]
+        no_edit: bool,
+    },
+
+    /// Print the staging-PPA autopkgtest trigger URLs.
+    Autopkgtest(BackportArgs),
+
+    /// Push the backport branch to the Foundations repository.
+    Push(BackportArgs),
 }
 
 /// CLI value for `thermite tui --style`.
@@ -536,6 +753,7 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
 
     shell::set_verbosity(cli.verbose);
+    thermite::ui::set_auto_approve(cli.yes);
     cache::activate(cli.cache);
 
     // The TUI installs its own tracing subscriber that routes output into the
@@ -572,31 +790,71 @@ async fn run() -> Result<()> {
             update::run(&params, &repo_path).await?;
         }
 
-        Commands::Backport {
-            rust_version,
-            source_release,
+        Commands::Backport { command, args } => {
+            dispatch_backport(command, args).await?;
+        }
+
+        Commands::Build {
             release,
-            lpuser,
-            lp_bug_number,
-            git_remote,
+            extra_ppa,
+            no_extra_ppas,
+            stage0_ppa,
+            retry,
             repo_dir,
-            dry_run,
-            stage0,
         } => {
-            let params = BackportParams::new(
-                &rust_version,
-                &source_release,
-                &release,
-                &lpuser,
-                &git_remote,
-                lp_bug_number.as_deref(),
-                dry_run,
-            )?
-            .with_stage0(stage0);
-
             let repo_path = resolve_repo_dir(repo_dir)?;
+            let stage0_ppa = stage0_ppa.or_else(|| {
+                backport::session_defaults(&repo_path)
+                    .ok()
+                    .flatten()
+                    .and_then(|d| d.stage0_ppa)
+            });
+            build::run(
+                &build::BuildFlags {
+                    release,
+                    extra_ppa,
+                    no_extra_ppas,
+                    stage0_ppa,
+                    retry,
+                },
+                &repo_path,
+            )
+            .await?;
+        }
 
-            backport::run(&params, &repo_path).await?;
+        Commands::Source { no_clean, repo_dir } => {
+            let repo_path = resolve_repo_dir(repo_dir)?;
+            build::run_source(&build::SourceFlags { no_clean }, &repo_path).await?;
+        }
+
+        Commands::Lintian { repo_dir } => {
+            let repo_path = resolve_repo_dir(repo_dir)?;
+            lintian::run(&repo_path).await?;
+        }
+
+        Commands::Ppa {
+            lpuser,
+            release,
+            ppa_name,
+            stage0_ppa,
+            dry_run,
+            repo_dir,
+        } => {
+            let repo_path = resolve_repo_dir(repo_dir)?;
+            let session = backport::session_defaults(&repo_path)?;
+            let lpuser = resolve::resolve_lpuser(lpuser.as_deref(), session.as_ref())?;
+            let stage0_ppa = stage0_ppa.or_else(|| session.and_then(|d| d.stage0_ppa));
+            ppa::run(
+                &ppa::PpaFlags {
+                    lpuser,
+                    release,
+                    ppa_name,
+                    dry_run,
+                    stage0_ppa,
+                },
+                &repo_path,
+            )
+            .await?;
         }
 
         Commands::Version { subcommand } => {
@@ -652,6 +910,101 @@ async fn run() -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Dispatch `thermite backport` and its subcommands.
+async fn dispatch_backport(
+    command: Option<Box<BackportCommands>>,
+    args: BackportArgs,
+) -> Result<()> {
+    let Some(command) = command else {
+        // Bare `thermite backport`: the full interactive workflow.
+        return run_full(&args).await;
+    };
+    match *command {
+        BackportCommands::Run(args) => run_full(&args).await,
+        BackportCommands::Start(args) => {
+            let repo = resolve_repo_dir(args.repo_dir.clone())?;
+            backport::start(&args.flags(), &repo).await
+        }
+        BackportCommands::Next {
+            until_pause,
+            repo_dir,
+        } => {
+            let repo = resolve_repo_dir(repo_dir)?;
+            backport::next(&repo, until_pause).await
+        }
+        BackportCommands::Status { json, repo_dir } => {
+            let repo = resolve_repo_dir(repo_dir)?;
+            backport::status(&repo, json)
+        }
+        BackportCommands::Skip { repo_dir } => {
+            let repo = resolve_repo_dir(repo_dir)?;
+            backport::skip(&repo)
+        }
+        BackportCommands::Abort { repo_dir } => {
+            let repo = resolve_repo_dir(repo_dir)?;
+            backport::abort(&repo)
+        }
+        BackportCommands::Branch(args) => standalone(BackportStep::Branch, &args).await,
+        BackportCommands::Changelog(args) => standalone(BackportStep::Changelog, &args).await,
+        BackportCommands::Compat {
+            args,
+            apply_dh_cargo_fix,
+            json,
+        } => {
+            standalone_with(
+                BackportStep::Compat,
+                &args,
+                backport::StepOptions {
+                    json,
+                    auto_fix: apply_dh_cargo_fix,
+                    no_edit: false,
+                },
+            )
+            .await
+        }
+        BackportCommands::DisableSelfBuild(args) => {
+            standalone(BackportStep::DisableSelfBuild, &args).await
+        }
+        BackportCommands::Stage0(args) => standalone(BackportStep::Stage0, &args).await,
+        BackportCommands::Staging { args, no_edit } => {
+            standalone_with(
+                BackportStep::Staging,
+                &args,
+                backport::StepOptions {
+                    json: false,
+                    auto_fix: false,
+                    no_edit,
+                },
+            )
+            .await
+        }
+        BackportCommands::Autopkgtest(args) => standalone(BackportStep::Autopkgtest, &args).await,
+        BackportCommands::Push(args) => standalone(BackportStep::Push, &args).await,
+    }
+}
+
+/// Run the full continuous workflow.
+async fn run_full(args: &BackportArgs) -> Result<()> {
+    let repo = resolve_repo_dir(args.repo_dir.clone())?;
+    let params = resolve::resolve_backport(&args.flags(), &repo, None)?;
+    backport::run(&params, &repo).await
+}
+
+/// Run one backport step on its own.
+async fn standalone(step: BackportStep, args: &BackportArgs) -> Result<()> {
+    standalone_with(step, args, backport::StepOptions::default()).await
+}
+
+/// Run one backport step with extra switches.
+async fn standalone_with(
+    step: BackportStep,
+    args: &BackportArgs,
+    opts: backport::StepOptions,
+) -> Result<()> {
+    let repo = resolve_repo_dir(args.repo_dir.clone())?;
+    backport::run_standalone_with(step, &args.flags(), &repo, opts).await
 }
 
 /// Dispatch the `thermite version` subcommands.
@@ -795,6 +1148,79 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn bare_backport_accepts_partial_flags() {
+        // Every parameter is optional so progressive prompts can fill them in.
+        assert!(Cli::try_parse_from(["thermite", "backport"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "-u", "1.97.1"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "run", "-u", "1.97.1"]).is_ok());
+    }
+
+    #[test]
+    fn backport_stepper_subcommands_parse() {
+        assert!(Cli::try_parse_from(["thermite", "backport", "start", "-u", "1.97.1"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "next"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "next", "--until-pause"]).is_ok());
+        // `continue` is accepted as an alias for `next`.
+        assert!(Cli::try_parse_from(["thermite", "backport", "continue"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "status"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "skip"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "backport", "abort"]).is_ok());
+    }
+
+    #[test]
+    fn backport_standalone_steps_parse() {
+        for step in [
+            "branch",
+            "changelog",
+            "disable-self-build",
+            "stage0",
+            "autopkgtest",
+            "push",
+        ] {
+            assert!(
+                Cli::try_parse_from(["thermite", "backport", step]).is_ok(),
+                "'{step}' should parse as a backport step"
+            );
+        }
+        assert!(Cli::try_parse_from(["thermite", "backport", "compat", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["thermite", "backport", "compat", "--apply-dh-cargo-fix"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["thermite", "backport", "staging", "--no-edit"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["thermite", "backport", "stage0", "--stage0-ppa", "me/seed"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn backport_flags_conflict_with_step_subcommands() {
+        assert!(Cli::try_parse_from(["thermite", "backport", "next", "-u", "1.97.1"]).is_err());
+    }
+
+    #[test]
+    fn generic_packaging_commands_parse() {
+        assert!(Cli::try_parse_from(["thermite", "build"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "build", "-r", "noble"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["thermite", "build", "--extra-ppa", "me/other", "--retry"])
+                .is_ok()
+        );
+        assert!(Cli::try_parse_from(["thermite", "build", "--no-extra-ppas"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "source", "--no-clean"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "lintian"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "ppa", "-l", "me"]).is_ok());
+        assert!(Cli::try_parse_from(["thermite", "ppa", "--dry-run", "-y"]).is_ok());
+    }
+
+    #[test]
+    fn yes_is_a_global_flag() {
+        assert!(Cli::try_parse_from(["thermite", "yes", "build", "--dry-run"]).is_err());
+        assert!(Cli::try_parse_from(["thermite", "--yes", "build"]).is_ok());
     }
 
     #[cfg(feature = "tui")]
