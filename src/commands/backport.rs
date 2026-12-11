@@ -10,7 +10,7 @@ use crate::steps::{
     build, changelog, compat, git, launchpad, lintian, ppa, stage0, tarball_fetch, uscan, vendor,
 };
 use crate::types::package_version::strip_ppa_suffix;
-use crate::types::params::BackportParams;
+use crate::types::params::{BackportParams, Stage0Ppa};
 use crate::types::versions::RustVersion;
 use crate::ui::{
     confirm_sink, print_info_box, print_phase_banner, print_phase_header, print_tool_checks,
@@ -1340,101 +1340,96 @@ pub async fn run(params: &BackportParams, repo_dir: &Path) -> Result<()> {
                 &format!("Documentation: {DOCS_BASE}#using-an-upstream-stage0-bootstrap-toolchain"),
             ],
         );
-        match prompt_select(
-            "How would you like to proceed?",
-            &[
-                "Prepare and upload the stage0 seed build",
-                "Skip — the seed PPA already has a published build (resume)",
-                "Abort",
-            ],
-            0,
-        ) {
-            0 => {
-                stage0_seed_ppa = match run_stage0_seed_build(
+        // Seed-PPA selection (`--stage0-ppa`): `Auto` prepares and uploads
+        // without prompts, continuing in the next PPA of the sequence on a
+        // rejection; `Named` uploads to a single dedicated PPA; `Ask` (the
+        // default) probes the sequence and prompts once — reuse an existing
+        // seed PPA (resume) or create the next free one.
+        match &params.stage0_ppa {
+            Stage0Ppa::Auto | Stage0Ppa::Named(_) => {
+                let initial_ppa_name = match &params.stage0_ppa {
+                    Stage0Ppa::Named(name) => name.clone(),
+                    _ => seed_ppa_name.clone(),
+                };
+                stage0_seed_ppa = run_stage0_seed_build(
                     params,
                     repo_dir,
                     &parent_dir,
                     rust_ver,
                     release,
                     &new_version,
+                    &initial_ppa_name,
                 )
-                .await?
-                {
-                    Some(ppa_ref) => Some(ppa_ref),
-                    None => {
-                        println!("Aborted.");
-                        return Ok(());
-                    }
-                };
+                .await?;
+                if stage0_seed_ppa.is_none() {
+                    println!("\n  Aborted.");
+                    return Ok(());
+                }
             }
-            1 => {
-                // Probe the seed PPA fallback sequence: a seed upload that was
-                // rejected for reusing a tarball filename with different
-                // contents continues in -stage0-2, -stage0-3, ...
+            Stage0Ppa::Ask => {
+                // Probe the fallback sequence and list every PPA that exists;
+                // stop at the first gap (the sequence only matters as a
+                // resume/fallback chain, so gaps are not worth probing past).
                 let mut candidates: Vec<String> = Vec::new();
                 let mut candidate = seed_ppa_name.clone();
-                for _ in 0..3 {
-                    if launchpad::ppa_exists(lpuser, &candidate)
+                loop {
+                    if !launchpad::ppa_exists(lpuser, &candidate)
                         .await
                         .unwrap_or(false)
                     {
-                        candidates.push(candidate.clone());
+                        break;
                     }
+                    candidates.push(candidate.clone());
                     match stage0::next_seed_ppa_name(&candidate) {
                         Some(next) => candidate = next,
                         None => break,
                     }
                 }
-                if candidates.is_empty() {
-                    println!(
-                        "  WARNING: no seed PPA ({seed_ppa_name}, {seed_ppa_name}-2, ...) \
-                         exists on Launchpad."
-                    );
-                    match prompt_select(
-                        "The real build cannot resolve its bootstrap compiler without it.",
-                        &["Continue anyway", "Abort"],
-                        0,
-                    ) {
-                        0 => stage0_seed_ppa = Some(seed_ppa_ref.clone()),
-                        _ => {
-                            println!("Aborted.");
-                            return Ok(());
-                        }
-                    }
-                } else {
-                    let mut options: Vec<String> = candidates
-                        .iter()
-                        .map(|c| format!("Use ppa:{lpuser}/{c}"))
-                        .collect();
-                    options.push("Enter a different seed PPA name".to_owned());
-                    options.push("Abort".to_owned());
-                    let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
-                    let choice = prompt_select(
-                        "Which PPA holds the published stage0 seed build?",
-                        &option_refs,
-                        0,
-                    );
-                    if choice == options.len() - 1 {
-                        println!("Aborted.");
-                        return Ok(());
-                    }
-                    let picked = if choice < candidates.len() {
-                        candidates[choice].clone()
-                    } else {
-                        let input = prompt_input("Seed PPA name (under your Launchpad user):");
-                        if input.is_empty() {
-                            println!("Aborted.");
-                            return Ok(());
-                        }
-                        input
-                    };
+                let mut options: Vec<String> = candidates
+                    .iter()
+                    .map(|c| format!("Use ppa:{lpuser}/{c} (resume)"))
+                    .collect();
+                let create_name = match candidates.last() {
+                    Some(last) => stage0::next_seed_ppa_name(last),
+                    None => Some(seed_ppa_name.clone()),
+                };
+                if let Some(next) = &create_name {
+                    options.push(format!(
+                        "Create ppa:{lpuser}/{next} and upload the seed build"
+                    ));
+                }
+                options.push("Abort".to_owned());
+                let option_refs: Vec<&str> = options.iter().map(String::as_str).collect();
+                let choice = prompt_select(
+                    "Which PPA should hold the stage0 seed build?",
+                    &option_refs,
+                    0,
+                );
+                if choice == options.len() - 1 {
+                    println!("\n  Aborted.");
+                    return Ok(());
+                }
+                if choice < candidates.len() {
+                    let picked = &candidates[choice];
                     stage0_seed_ppa = Some(format!("{lpuser}/{picked}"));
                     println!("  Continuing with existing seed PPA: {lpuser}/{picked}");
+                } else {
+                    let next = create_name.expect("create option is offered whenever it is chosen");
+                    stage0_seed_ppa = run_stage0_seed_build(
+                        params,
+                        repo_dir,
+                        &parent_dir,
+                        rust_ver,
+                        release,
+                        &new_version,
+                        &next,
+                    )
+                    .await?;
+                    if stage0_seed_ppa.is_none() {
+                        println!("\n  Aborted.");
+                        return Ok(());
+                    }
                 }
-            }
-            _ => {
-                println!("Aborted.");
-                return Ok(());
             }
         }
     }
@@ -2037,12 +2032,14 @@ fn staging_ppa_extra_repository(release: &str) -> String {
 /// bundles the upstream pre-built stage0 binaries via
 /// `debian/rules source_orig-stage0`, applies the temporary
 /// `debian/control`/`debian/rules` edits, builds the seed source package and
-/// uploads it to a dedicated personal PPA. Returns `Some` with the seed PPA
-/// reference (`user/name`), or `None` when the user aborts.
+/// uploads it to a personal PPA. Returns `Some` with the seed PPA reference
+/// (`user/name`), or `None` when the user aborts.
 ///
-/// The seed PPA is named `<suggested PPA>-stage0` (e.g.
-/// `rustc-1.92-jammy-stage0`) so the two builds remain distinguishable on
-/// Launchpad.
+/// The upload starts at `initial_ppa_name` and then behaves per
+/// `params.stage0_ppa`: `Auto` silently continues with the next PPA in the
+/// fallback sequence (`rustc-X.Y-<release>-stage0-2`, `-3`, ...), `Ask`
+/// prompts before each fallback, and `Named` treats a rejection as a hard
+/// error.
 async fn run_stage0_seed_build(
     params: &BackportParams,
     repo_dir: &Path,
@@ -2050,6 +2047,7 @@ async fn run_stage0_seed_build(
     rust_ver: &RustVersion,
     release: &str,
     new_version: &str,
+    initial_ppa_name: &str,
 ) -> Result<Option<String>> {
     // Fail fast when the packaging no longer contains the lines the seed
     // build relies on — before the multi-gigabyte tree copy and the stage0
@@ -2059,8 +2057,7 @@ async fn run_stage0_seed_build(
     let lpuser = &params.lpuser;
     let rust_short = rust_ver.short().to_string();
     let pkg_name = format!("rustc-{rust_short}");
-    let seed_ppa_name = format!("rustc-{rust_short}-{release}-stage0");
-    let seed_ppa_ref = format!("{lpuser}/{seed_ppa_name}");
+    let initial_ppa_ref = format!("{lpuser}/{initial_ppa_name}");
     let stage0_ver = stage0::stage0_version(new_version)?;
     let seed_parent = parent_dir.join(format!("rustc-{rust_short}-stage0-seed"));
     let seed_repo_name = repo_dir
@@ -2079,14 +2076,14 @@ async fn run_stage0_seed_build(
     // Re-uploads get a fresh ~ppaN suffix, like the ordinary PPA build in
     // Phase 11. The suffix does not change the expected orig tarball names
     // (they are derived from the upstream component only).
-    let seed_n = match launchpad::ppa_source_versions(lpuser, &seed_ppa_name, &pkg_name).await {
+    let seed_n = match launchpad::ppa_source_versions(lpuser, initial_ppa_name, &pkg_name).await {
         Ok(existing) => {
             let n = ppa::next_ppa_upload_number(&stage0_ver, &existing, None);
             println!("  Using version {stage0_ver}~ppa{n}.");
             n
         }
         Err(e) => {
-            println!("  Could not query versions in {seed_ppa_ref} on Launchpad: {e}");
+            println!("  Could not query versions in {initial_ppa_ref} on Launchpad: {e}");
             let input = prompt_input("Seed PPA upload number? [1]");
             input.parse().unwrap_or(1)
         }
@@ -2139,11 +2136,12 @@ async fn run_stage0_seed_build(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // Upload, falling back to the next seed PPA when Launchpad rejects the
-    // upload: tarball filenames come from the version string, so a regenerated
-    // stage0 tarball (same name, different contents) can never re-enter a PPA
-    // that already received the previous contents. The fallback continues in
-    // rustc-<X.Y>-<release>-stage0-2, -stage0-3, ...; every downstream phase
+    // Upload, per `params.stage0_ppa` when Launchpad rejects the upload:
+    // tarball filenames come from the version string, so a regenerated
+    // stage0 tarball (same name, different contents) can never re-enter a
+    // PPA that already received the previous contents. `Auto` continues
+    // silently in rustc-<X.Y>-<release>-stage0-2, -stage0-3, ...; `Ask`
+    // prompts before each step; `Named` fails hard. Every downstream phase
     // uses whichever seed PPA the upload actually landed in.
     //
     // dput refuses to re-upload a `.changes` file it has already uploaded
@@ -2151,8 +2149,8 @@ async fn run_stage0_seed_build(
     // Launchpad REJECTS the upload, which is exactly the fallback case. The
     // marker is a local convenience guard; Launchpad decides acceptance, so
     // remove it before every upload attempt.
-    let mut upload_ppa_name = seed_ppa_name.clone();
-    let mut create_confirmed = false;
+    let mut upload_ppa_name = initial_ppa_name.to_owned();
+    let mut create_confirmed = !matches!(params.stage0_ppa, Stage0Ppa::Ask);
     let uploaded_ppa_name = loop {
         ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, create_confirmed).await?;
         let upload_ppa_ref = format!("{lpuser}/{upload_ppa_name}");
@@ -2201,7 +2199,19 @@ async fn run_stage0_seed_build(
                 if ppa::is_rejection(&stdout, &stderr) =>
             {
                 println!("  Launchpad rejected the seed upload.");
-                let Some(next) = stage0::next_seed_ppa_name(&upload_ppa_name) else {
+                let next = match &params.stage0_ppa {
+                    Stage0Ppa::Named(_) => {
+                        println!("  --stage0-ppa names a single PPA; refusing to fall back.");
+                        return Err(ThermiteError::CommandFailed {
+                            cmd: "stage0 seed upload".to_owned(),
+                            code: 0,
+                            stdout,
+                            stderr,
+                        });
+                    }
+                    _ => stage0::next_seed_ppa_name(&upload_ppa_name),
+                };
+                let Some(next) = next else {
                     return Err(ThermiteError::CommandFailed {
                         cmd: "stage0 seed upload".to_owned(),
                         code: 0,
@@ -2209,25 +2219,34 @@ async fn run_stage0_seed_build(
                         stderr,
                     });
                 };
-                if prompt_select(
-                    "Launchpad rejected the seed upload — a common cause is a same-named \
-                     tarball with different contents already existing in this PPA (tarball \
-                     names come from the version string, so a regenerated stage0 tarball \
-                     cannot re-enter it). Create the next seed PPA and upload there?",
-                    &[
-                        &format!("Create ppa:{lpuser}/{next} and upload there"),
-                        "Abort",
-                    ],
-                    0,
-                ) != 0
-                {
-                    println!("Aborted.");
-                    return Ok(None);
+                match &params.stage0_ppa {
+                    Stage0Ppa::Auto => {
+                        println!("  Continuing with the next seed PPA: {lpuser}/{next}");
+                    }
+                    _ => {
+                        if prompt_select(
+                            "Launchpad rejected the seed upload — a common cause is a \
+                             same-named tarball with different contents already existing \
+                             in this PPA (tarball names come from the version string, so \
+                             a regenerated stage0 tarball cannot re-enter it). Create the \
+                             next seed PPA and upload there?",
+                            &[
+                                &format!("Create ppa:{lpuser}/{next} and upload there"),
+                                "Abort",
+                            ],
+                            0,
+                        ) != 0
+                        {
+                            println!("Aborted.");
+                            return Ok(None);
+                        }
+                    }
                 }
-                upload_ppa_name = next;
-                // The fallback prompt approved both creating the next PPA and
-                // uploading there; skip the duplicate creation confirmation.
+                // The fallback (prompt or silent walk) approved creating
+                // the next PPA and uploading there; skip the duplicate
+                // creation confirmation.
                 create_confirmed = true;
+                upload_ppa_name = next;
             }
             Err(e) => return Err(e),
         }

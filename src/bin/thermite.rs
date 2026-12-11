@@ -11,7 +11,7 @@ use thermite::commands::{backport, tarball, update, version};
 use thermite::error::{Result, ThermiteError};
 use thermite::shell;
 use thermite::types::params::{
-    BackportParams, CacheMode, TarballAction, TarballParams, UpdateParams,
+    BackportParams, CacheMode, Stage0Ppa, TarballAction, TarballParams, UpdateParams,
 };
 
 /// thermite — Ubuntu Rust toolchain packaging tool.
@@ -121,6 +121,15 @@ enum Commands {
         /// build from it. See the backport runbook Appendix D.
         #[arg(long)]
         stage0: bool,
+
+        /// How the seed build picks its PPA (with --stage0): 'auto' runs
+        /// Phase 7.5 without prompts, continuing with the next PPA of the
+        /// rustc-X.Y-<release>-stage0(-N) sequence whenever Launchpad rejects
+        /// the upload; 'ask' lists the existing seed PPAs and prompts once;
+        /// any other value is the name of a dedicated PPA to upload to
+        /// without fallback.
+        #[arg(long, requires = "stage0")]
+        stage0_ppa: Option<String>,
     },
 
     /// Parse, explain, format, or bump Ubuntu rustc package version strings.
@@ -582,7 +591,12 @@ async fn run() -> Result<()> {
             repo_dir,
             dry_run,
             stage0,
+            stage0_ppa,
         } => {
+            let stage0_ppa = match &stage0_ppa {
+                Some(value) => Stage0Ppa::parse(value)?,
+                None => Stage0Ppa::default(),
+            };
             let params = BackportParams::new(
                 &rust_version,
                 &source_release,
@@ -592,7 +606,8 @@ async fn run() -> Result<()> {
                 lp_bug_number.as_deref(),
                 dry_run,
             )?
-            .with_stage0(stage0);
+            .with_stage0(stage0)
+            .with_stage0_ppa(stage0_ppa);
 
             let repo_path = resolve_repo_dir(repo_dir)?;
 
