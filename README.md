@@ -105,17 +105,31 @@ Options:
                    How to use the persistent Launchpad archive result cache
                    (~/.cache/canonical/thermite/launchpad/). See "archive
                    result cache" below. [default: on]
+  -y, --yes        Approve irreversible operations (PPA creation, dput, git
+                   push) without asking. Required for those steps when stdin
+                   is not a terminal.
   -h, --help       Print help
   -V, --version    Print version
 
 Commands:
   update    Package a new upstream Rust toolchain release for Ubuntu
   backport  Backport an existing Rust toolchain package to an older Ubuntu release
+  build     Build the package locally with sbuild
+  source    Build the installable source package (dpkg-buildpackage -S)
+  lintian   Run lintian over the source package
+  ppa       Upload a ~ppaN development build to your personal Launchpad PPA
   version   Parse, explain, format, or bump Ubuntu rustc package version strings
   tarball   Download or regenerate the orig and orig-vendor source tarballs
   tui       Interactive terminal UI over the packaging commands (feature-gated)
   help      Print this message or the help of the given subcommand(s)
 ```
+
+Every parameter of `thermite backport` is optional. Anything omitted is
+resolved progressively: from an active workflow session, then from the package
+itself (`debian/changelog`, the current git branch) and `$LPUSER`, and finally
+by asking. `thermite backport -u 1.97.1` therefore only asks for what it still
+needs. In a non-interactive shell (CI, an agent capturing output) the missing
+value becomes a hard error naming the flag instead of a silent default.
 
 ### `thermite update`
 
@@ -182,7 +196,10 @@ packaging workflow.
 Adapts an existing versioned `rustc-X.Y` package for an older Ubuntu release.
 
 ```
-thermite backport [OPTIONS]
+thermite backport [OPTIONS]              # same as `thermite backport run`
+thermite backport <COMMAND>
+
+Options (all optional — see "progressive parameters" above):
   -u, --rust-version      <X.Y.Z>   Rust version to backport        (e.g. 1.85.0)
   -s, --source-release    <NAME>    Ubuntu release to port FROM      (e.g. noble, or 'devel')
   -r, --release           <NAME>    Ubuntu release to port TO        (e.g. jammy)
@@ -199,6 +216,88 @@ thermite backport [OPTIONS]
                                     stage0 binaries in a dedicated personal
                                     PPA (runbook Appendix D), then bootstrap
                                     the real build from it
+      --stage0-ppa     <NAME>       Dedicated stage0 seed PPA name
+                                    [default: rustc-X.Y-<release>-stage0]
+
+Commands:
+  run                 Run the full interactive workflow (the default)
+  start               Start a step-by-step workflow
+  next                Run the next step (alias: continue)
+  status              Show the workflow's progress
+  skip                Skip the current step
+  abort               Discard the workflow state
+  branch              Create or switch to the `<release>-X.Y` branch
+  changelog           Write and commit the backport changelog entry
+  compat              Run the compatibility checks (--json, --apply-dh-cargo-fix)
+  disable-self-build  Remove the autopkgtest self-build test
+  stage0              Build the stage0 seed package and upload it to its PPA
+  staging             Finalize the changelog and upload to the staging PPA
+  autopkgtest         Print the staging-PPA autopkgtest trigger URLs
+  push                Push the backport branch to the Foundations repository
+```
+
+#### Step-by-step workflow
+
+`thermite backport` normally takes the terminal for the whole run. When you
+want control back between steps — or you are an agent that cannot answer
+prompts — use the stateful stepper instead:
+
+```sh
+thermite backport start -u 1.97.1        # validate, resolve parameters, write state
+thermite backport next                   # run one step
+thermite backport status                 # checklist of every step
+thermite backport next --until-pause     # run until a step needs you
+thermite backport skip                   # skip the current step
+thermite backport abort                  # forget the workflow (files stay)
+```
+
+The state lives in `<git-dir>/thermite/backport.json` — inside the git
+directory, never in the source tree, so `dpkg-source -b` and `git status` stay
+clean. A step that genuinely needs the outside world (a failed build, a PPA
+build in progress, autopkgtests) records why and stops; `next` resumes from
+there. `status --json` prints the same state for scripts.
+
+Any step also runs on its own, with or without an active workflow:
+
+```sh
+thermite backport compat --json
+thermite backport stage0 --stage0-ppa me/rustc-1.97-jammy-stage0
+thermite backport staging --no-edit
+```
+
+Steps that are not backport-specific live at the top level (see below):
+`thermite build`, `thermite source`, `thermite lintian`, `thermite ppa`.
+
+#### `thermite build`
+
+Builds the package with `sbuild`. The target release is taken from
+`debian/changelog` when `-r` is omitted. Backport trees get
+`ppa:rust-toolchain/staging` (and the stage0 seed PPA from the active session)
+as extra repositories automatically; `--no-extra-ppas` disables that and
+`--extra-ppa owner/name` adds more.
+
+```sh
+thermite build -r jammy --retry
+```
+
+#### `thermite source`
+
+Resets quilt state, cleans previous artifacts and runs `dpkg-buildpackage -S`.
+`--no-clean` skips the reset.
+
+#### `thermite lintian`
+
+Runs lintian and prints the tags that are expected for a versioned `rustc-X.Y`
+package. The log is written to `../lintian.log`.
+
+#### `thermite ppa`
+
+Creates the personal PPA if needed, builds a `~ppaN` source package, uploads
+it, verifies that Launchpad accepted it, and restores the changelog
+byte-for-byte. The PPA name defaults to `rustc-X.Y-<release>`.
+
+```sh
+thermite ppa -l jdoe --stage0-ppa jdoe/rustc-1.97-jammy-stage0
 ```
 
 #### Example: backport Rust 1.85.0 from Noble to Jammy (with bug)
@@ -577,7 +676,15 @@ src/
   bin/thermite.rs       CLI entry point (clap argument parsing and dispatch)
   commands/
     update.rs           Orchestrates the full update workflow
-    backport.rs         Orchestrates the full backport workflow
+    resolve.rs          Progressive parameter resolution (flags, session, repo, prompt)
+    build.rs            `thermite build` (sbuild) and `thermite source`
+    lintian.rs          `thermite lintian`
+    ppa.rs              `thermite ppa` and the shared personal-PPA helpers
+    backport/
+      mod.rs            Continuous runner, step-by-step workflow, standalone steps
+      context.rs        Ctx — the state passed between steps
+      phases.rs         One function per backport step
+      state.rs          `<git-dir>/thermite/backport.json` persistence
     version.rs          Version string utilities (parse, explain, format, bump)
     tarball.rs          Download/generate/overlay the source tarballs
     tui/                Interactive terminal UI (feature-gated; ratatui)

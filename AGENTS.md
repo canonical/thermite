@@ -47,6 +47,14 @@ These parameters are used as described in the 'backport' workflow: https://docum
 - `/docs`: top-level folder for documentation related to the project, including design documents, user guides, and reference materials.
 - `/examples`: top-level folder for example code and usage demonstrations for the thermite tool.
 
+## Command structure and the backport workflow
+
+- Generic packaging commands live at the top level: `thermite build`, `thermite source`, `thermite lintian`, `thermite ppa`. They work in both update and backport trees.
+- Backport-specific steps live under `thermite backport <step>` (`branch`, `changelog`, `compat`, `disable-self-build`, `stage0`, `staging`, `autopkgtest`, `push`).
+- `thermite backport` (bare) and `thermite backport run` run the full interactive workflow. `start` / `next` / `status` / `skip` / `abort` drive the same steps one at a time. The workflow position is persisted in `<git-dir>/thermite/backport.json` — inside the git directory, never the source tree, because a `.thermite/` directory would break `dpkg-source -b` and show up in `git status`.
+- All of these dispatch through the same functions in `src/commands/backport/phases.rs`; a step returns `Step::{Done, WaitingForUser, Aborted}`. Steps that need the outside world (a failed build, an in-progress PPA build, autopkgtests) return `WaitingForUser` in step mode and prompt in continuous mode.
+- Missing CLI parameters are resolved by `src/commands/resolve.rs` in this order: explicit flag, active session state, repository/`$LPUSER` inference, interactive prompt. With no terminal and nothing to prompt with, the failure is `ThermiteError::MissingParameter` naming the flag — never a silent default. Irreversible operations require `--yes` (`-y`) when stdin is not a terminal.
+
 
 ## Skills
 thermite makes heavy use of the `debian-packaging` skill.  This skill provides functionality for working with Debian-style source packages, including preparing source packages, building source packages, and managing package changelogs.  The `debian-packaging` skill is used extensively in both the 'update' and 'backport' workflows to manage the preparation and building of Rust toolchain Ubuntu packages.
