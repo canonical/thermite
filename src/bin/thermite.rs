@@ -277,14 +277,16 @@ impl BackportArgs {
 
 #[derive(Debug, Subcommand)]
 enum BackportCommands {
-    /// Run the full interactive backport workflow (the default).
+    /// Run the full workflow, every step interactively (the default).
+    #[command(display_order = 0)]
     Run(BackportArgs),
 
-    /// Start a step-by-step workflow: resolve parameters and write state.
+    /// Workflow: start a step-by-step run and write its state.
+    #[command(display_order = 10)]
     Start(BackportArgs),
 
-    /// Run the next step of the active workflow.
-    #[command(alias = "continue")]
+    /// Workflow: run the next step of the active workflow.
+    #[command(alias = "continue", display_order = 11)]
     Next {
         /// Keep running automated steps until one needs the user.
         #[arg(long)]
@@ -296,7 +298,8 @@ enum BackportCommands {
         repo_dir: Option<PathBuf>,
     },
 
-    /// Show the active workflow's progress.
+    /// Workflow: show the active workflow's progress.
+    #[command(display_order = 12)]
     Status {
         /// Output the state file as JSON.
         #[arg(long)]
@@ -308,7 +311,8 @@ enum BackportCommands {
         repo_dir: Option<PathBuf>,
     },
 
-    /// Skip the current step.
+    /// Workflow: skip the current step.
+    #[command(display_order = 13)]
     Skip {
         /// Path to the root of the Debian source package (defaults to the
         /// current working directory).
@@ -316,7 +320,8 @@ enum BackportCommands {
         repo_dir: Option<PathBuf>,
     },
 
-    /// Discard the active workflow state (the branch and files stay).
+    /// Workflow: discard the state (the branch and files stay).
+    #[command(display_order = 14)]
     Abort {
         /// Path to the root of the Debian source package (defaults to the
         /// current working directory).
@@ -324,13 +329,16 @@ enum BackportCommands {
         repo_dir: Option<PathBuf>,
     },
 
-    /// Create or switch to the `<release>-X.Y` branch.
+    /// Step: create or switch to the `<release>-X.Y` branch.
+    #[command(display_order = 20)]
     Branch(BackportArgs),
 
-    /// Write and commit the backport changelog entry.
+    /// Step: write and commit the backport changelog entry.
+    #[command(display_order = 21)]
     Changelog(BackportArgs),
 
-    /// Run the compatibility checks against the target release.
+    /// Step: run the compatibility checks.
+    #[command(display_order = 22)]
     Compat {
         #[command(flatten)]
         args: BackportArgs,
@@ -345,13 +353,16 @@ enum BackportCommands {
         json: bool,
     },
 
-    /// Remove the autopkgtest self-build test and commit.
+    /// Step: remove the autopkgtest self-build test.
+    #[command(display_order = 23)]
     DisableSelfBuild(BackportArgs),
 
-    /// Build the stage0 seed package and upload it to its PPA.
+    /// Step: build the stage0 seed package and upload it to its PPA.
+    #[command(display_order = 24)]
     Stage0(BackportArgs),
 
-    /// Finalize the changelog and upload to ppa:rust-toolchain/staging.
+    /// Step: finalize the changelog and upload to the staging PPA.
+    #[command(display_order = 25)]
     Staging {
         #[command(flatten)]
         args: BackportArgs,
@@ -361,10 +372,12 @@ enum BackportCommands {
         no_edit: bool,
     },
 
-    /// Print the staging-PPA autopkgtest trigger URLs.
+    /// Step: print the staging-PPA autopkgtest URLs.
+    #[command(display_order = 26)]
     Autopkgtest(BackportArgs),
 
-    /// Push the backport branch to the Foundations repository.
+    /// Step: push the branch to the Foundations repository.
+    #[command(display_order = 27)]
     Push(BackportArgs),
 }
 

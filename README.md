@@ -219,13 +219,17 @@ Options (all optional — see "progressive parameters" above):
       --stage0-ppa     <NAME>       Dedicated stage0 seed PPA name
                                     [default: rustc-X.Y-<release>-stage0]
 
-Commands:
-  run                 Run the full interactive workflow (the default)
-  start               Start a step-by-step workflow
+Full workflow:
+  run                 Run the full workflow, every step interactively (the default)
+
+Step-by-step workflow:
+  start               Start a step-by-step run and write its state
   next                Run the next step (alias: continue)
   status              Show the workflow's progress
   skip                Skip the current step
   abort               Discard the workflow state
+
+Standalone steps:
   branch              Create or switch to the `<release>-X.Y` branch
   changelog           Write and commit the backport changelog entry
   compat              Run the compatibility checks (--json, --apply-dh-cargo-fix)
@@ -235,6 +239,10 @@ Commands:
   autopkgtest         Print the staging-PPA autopkgtest trigger URLs
   push                Push the backport branch to the Foundations repository
 ```
+
+The three groups are listed in that order; clap has no per-subcommand help
+headings, so the group is shown as a prefix on each line (`Workflow:`, `Step:`)
+rather than as a separate section.
 
 #### Step-by-step workflow
 
