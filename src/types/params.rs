@@ -33,6 +33,8 @@ pub struct BackportParams {
     /// build from it. Used when `rustc-(N-1)` is not available for the target
     /// release.
     pub stage0: bool,
+    /// How the stage0 seed build picks the personal PPA it uploads to.
+    pub stage0_ppa: Stage0Ppa,
 }
 
 impl BackportParams {
@@ -95,12 +97,19 @@ impl BackportParams {
             lp_bug_number: lp_bug_number.map(|s| s.to_owned()),
             dry_run,
             stage0: false,
+            stage0_ppa: Stage0Ppa::default(),
         })
     }
 
     /// Set the stage0 bootstrap flag (builder style).
     pub fn with_stage0(mut self, stage0: bool) -> Self {
         self.stage0 = stage0;
+        self
+    }
+
+    /// Set the stage0 seed-PPA selection strategy (builder style).
+    pub fn with_stage0_ppa(mut self, stage0_ppa: Stage0Ppa) -> Self {
+        self.stage0_ppa = stage0_ppa;
         self
     }
 }
@@ -311,6 +320,76 @@ mod backport_params_tests {
             matches!(result, Err(ThermiteError::InvalidBackportReleases(_))),
             "expected InvalidBackportReleases for 'devel' target, got: {result:?}"
         );
+    }
+}
+
+/// How the `--stage0` seed build picks the personal PPA it uploads to.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Stage0Ppa {
+    /// Probe the `rustc-X.Y-<release>-stage0(-N)` sequence and prompt once:
+    /// reuse an existing seed PPA (resume), create the next free one and
+    /// upload, or abort. The default.
+    #[default]
+    Ask,
+    /// Run Phase 7.5 non-interactively: upload to the base seed PPA and
+    /// silently continue with the next PPA in the sequence (creating it)
+    /// whenever Launchpad rejects the upload.
+    Auto,
+    /// Upload only to this PPA name (under the Launchpad user); a rejected
+    /// upload is a hard error.
+    Named(String),
+}
+
+impl Stage0Ppa {
+    /// Parse a `--stage0-ppa` value: the literals `auto` and `ask`
+    /// (case-insensitive) or a PPA name under the Launchpad user.
+    pub fn parse(value: &str) -> Result<Self> {
+        if value.eq_ignore_ascii_case("auto") {
+            Ok(Self::Auto)
+        } else if value.eq_ignore_ascii_case("ask") {
+            Ok(Self::Ask)
+        } else if !value.trim().is_empty() {
+            Ok(Self::Named(value.trim().to_owned()))
+        } else {
+            Err(ThermiteError::InvalidStage0Ppa(value.to_owned()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod stage0_ppa_tests {
+    use super::*;
+
+    #[test]
+    fn parses_auto_and_ask_case_insensitively() {
+        assert_eq!(Stage0Ppa::parse("auto").unwrap(), Stage0Ppa::Auto);
+        assert_eq!(Stage0Ppa::parse("ASK").unwrap(), Stage0Ppa::Ask);
+        assert_eq!(Stage0Ppa::parse("Ask").unwrap(), Stage0Ppa::Ask);
+    }
+
+    #[test]
+    fn parses_any_other_value_as_a_ppa_name() {
+        assert_eq!(
+            Stage0Ppa::parse("rustc-1.97-jammy-stage0-3").unwrap(),
+            Stage0Ppa::Named("rustc-1.97-jammy-stage0-3".to_owned())
+        );
+    }
+
+    #[test]
+    fn empty_value_is_rejected() {
+        assert!(matches!(
+            Stage0Ppa::parse(""),
+            Err(ThermiteError::InvalidStage0Ppa(_))
+        ));
+        assert!(matches!(
+            Stage0Ppa::parse("   "),
+            Err(ThermiteError::InvalidStage0Ppa(_))
+        ));
+    }
+
+    #[test]
+    fn default_is_ask() {
+        assert_eq!(Stage0Ppa::default(), Stage0Ppa::Ask);
     }
 }
 

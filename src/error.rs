@@ -63,6 +63,11 @@ pub enum ThermiteError {
     #[error("invalid backport releases: {0}")]
     InvalidBackportReleases(String),
 
+    /// The `--stage0-ppa` value was neither `auto`, `ask`, nor a usable PPA
+    /// name.
+    #[error("invalid --stage0-ppa value '{0}': expected 'auto', 'ask', or a PPA name")]
+    InvalidStage0Ppa(String),
+
     #[error("IO error: {0}")]
     Io(#[from] std::io::Error),
 

@@ -199,6 +199,13 @@ thermite backport [OPTIONS]
                                     stage0 binaries in a dedicated personal
                                     PPA (runbook Appendix D), then bootstrap
                                     the real build from it
+      --stage0-ppa          <VALUE> Seed-PPA selection with --stage0: 'auto'
+                                    runs Phase 7.5 without prompts and falls
+                                    back to the next PPA in the sequence on a
+                                    rejection; 'ask' lists the existing seed
+                                    PPAs and prompts once [default: ask]; or
+                                    the name of a dedicated PPA to upload to
+                                    without fallback
 ```
 
 #### Example: backport Rust 1.85.0 from Noble to Jammy (with bug)
@@ -262,6 +269,15 @@ The seed build never leaves the personal PPA: it contains pre-built binaries
 and must not be uploaded to the staging PPA or the Archive.  Before the
 staging upload (Phase 12), thermite asks you to confirm with the team how the
 staging PPA resolves its bootstrap compiler.
+
+By default (or with `--stage0-ppa ask`) thermite lists the seed PPAs that
+already exist in the `rustc-N-<release>-stage0(-N)` sequence and asks which to
+use: resume from an existing one, create the next free one, or abort.  Use
+`--stage0-ppa auto` for unattended runs: Phase 7.5 runs without prompts and,
+when Launchpad rejects the seed upload because a same-named tarball with
+different contents already exists in the PPA, thermite silently continues with
+the next PPA in the sequence.  `--stage0-ppa <name>` uploads to that single
+PPA and treats a rejection as a hard error.
 
 ### `thermite version`
 
@@ -558,7 +574,7 @@ start of each phase.
 | 5 | Provide orig tarball — reuse locally, download automatically from the staging PPA / Ubuntu archive, or regenerate with `uscan` | Interactive |
 | 6 | Provide orig-vendor tarball — reuse, download, or regenerate with `debian/rules vendor-tarball` | Interactive |
 | 7 | Disable autopkgtest self-build test in `debian/tests/control` | Automated |
-| 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA (created on demand with the `security` pocket; re-uploads get an auto-bumped `~ppaN`) | Interactive |
+| 7.5 | Stage0 bootstrap seed build — only with `--stage0`: build the package with upstream pre-built stage0 binaries in a dedicated personal PPA (created on demand with the `security` pocket; re-uploads get an auto-bumped `~ppaN`); PPA selection per `--stage0-ppa` (`auto` = fully automated with sequence fallback, `ask` = one prompt, or a dedicated PPA name) | Interactive (Automated with `--stage0-ppa auto`) |
 | 8 | Build validation — local `sbuild` build in a clean chroot, or build in the personal PPA instead (source upload with an auto-bumped `~ppaN` version, never committed; a failed Launchpad build can be fixed and re-uploaded in the loop); skippable | Interactive |
 | 9 | Build source package with `dpkg-buildpackage -S` (skippable if `.dsc` exists) | Interactive |
 | 10 | Lintian checks on the source package (skippable) | Interactive |
