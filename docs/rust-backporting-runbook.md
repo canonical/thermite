@@ -1301,6 +1301,16 @@ dch -bv "<current_version>~ppa1" --distribution "<release>" "PPA upload"
 
 Increment `~ppa<N>` (e.g. `~ppa2`, `~ppa3`) for each re-upload to the same PPA.
 
+> **Launchpad PPA filenames are immutable.** Tarball filenames come from the
+> version string's upstream component, which the `~ppaN` suffix does not
+> change: a debian/-only fix re-uploads the identical tarball and is accepted,
+> but if the orig or orig-vendor tarball itself must be regenerated with
+> different contents between uploads, every further upload to this PPA is
+> rejected ("File ... already exists in ..., but uploaded version has
+> different contents"). thermite's automatic fallback covers only the stage0
+> seed sequence (§ D.5); for the personal PPA, continue manually in a new PPA
+> and point the remaining phases at it.
+
 #### 3.8.3 Upload to PPA
 
 Clean build artifacts, then build the source package:
