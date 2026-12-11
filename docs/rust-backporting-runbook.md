@@ -1813,6 +1813,10 @@ The stage0 tarball is large; expect upload and build times to be significantly l
 > build's PPA dependency at the PPA that actually holds the good seed. Also
 > remove dput's `<changes>.ppa.upload` marker before re-uploading the same
 > `.changes` file: dput writes it even for uploads Launchpad rejects.
+> Launchpad rejects uploads asynchronously: dput exits zero with clean output
+> and the rejection arrives only by email, so verify the upload on the PPA
+> page (or via the Launchpad API) before assuming it succeeded — thermite
+> polls for the upload's publication for this reason.
 >
 > **Ensures:** The package builds successfully using the pre-built stage0 binaries. The resulting
 > binary package is the bootstrapping compiler for the second build.

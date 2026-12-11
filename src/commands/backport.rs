@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use tracing::info;
 
@@ -2159,7 +2160,32 @@ async fn run_stage0_seed_build(
             break upload_ppa_name;
         }
         ppa::remove_dput_marker(&seed_changes)?;
-        match ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await {
+        let mut outcome = ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await;
+        if outcome.is_ok() {
+            // dput exiting zero only means the files reached the upload
+            // queue: Launchpad's upload processor accepts or rejects
+            // asynchronously — a rejected upload never publishes, dput's
+            // output stays clean, and the rejection arrives by email only.
+            // Verify the version actually appeared before treating the
+            // upload as successful.
+            let published =
+                wait_for_ppa_publication(lpuser, &upload_ppa_name, &pkg_name, &seed_version)
+                    .await?;
+            if !published {
+                outcome = Err(ThermiteError::CommandFailed {
+                    cmd: "seed upload verification".to_owned(),
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Rejected: {seed_version} was not published to {upload_ppa_ref} \
+                         within {UPLOAD_PROCESSING_TIMEOUT_SECS} s — Launchpad's upload \
+                         processor most likely rejected the upload (check the rejection \
+                         email)."
+                    ),
+                });
+            }
+        }
+        match outcome {
             Ok(()) => {
                 println!("  Uploaded stage0 seed to {upload_ppa_ref}.");
                 break upload_ppa_name;
@@ -2177,9 +2203,10 @@ async fn run_stage0_seed_build(
                     });
                 };
                 if prompt_select(
-                    "A same-named tarball with different contents already exists in this PPA \
-                     (tarball names come from the version string, so a regenerated stage0 \
-                     tarball cannot re-enter it). Create the next seed PPA and upload there?",
+                    "Launchpad rejected the seed upload — a common cause is a same-named \
+                     tarball with different contents already existing in this PPA (tarball \
+                     names come from the version string, so a regenerated stage0 tarball \
+                     cannot re-enter it). Create the next seed PPA and upload there?",
                     &[
                         &format!("Create ppa:{lpuser}/{next} and upload there"),
                         "Abort",
@@ -2427,6 +2454,53 @@ async fn run_interactive_local_build(
                 }
             }
         }
+    }
+}
+
+/// Launchpad's upload processor accepts or rejects an upload asynchronously
+/// after dput queues the files, and the stage0 tarball is multi-GB — give it
+/// enough time to checksum before concluding a rejection.
+const UPLOAD_PROCESSING_TIMEOUT_SECS: u64 = 600;
+const UPLOAD_PROCESSING_POLL_SECS: u64 = 20;
+
+/// Wait until `version` of `pkg_name` shows up in the PPA `lpuser/ppa_name`,
+/// or the timeout elapses.
+///
+/// dput exiting zero only means the files reached the upload queue:
+/// Launchpad's upload processor accepts or rejects the package
+/// asynchronously, and a rejected upload never creates a publication — dput's
+/// output stays clean and the rejection arrives by email only. Polling for
+/// the version's appearance closes that gap: an accepted upload shows up as
+/// Pending (then Published) within minutes, a rejected one never appears.
+///
+/// Returns `true` when the version appeared.
+///
+/// # Errors
+///
+/// Propagates Launchpad query errors.
+async fn wait_for_ppa_publication(
+    lpuser: &str,
+    ppa_name: &str,
+    pkg_name: &str,
+    version: &str,
+) -> Result<bool> {
+    let deadline =
+        tokio::time::Instant::now() + Duration::from_secs(UPLOAD_PROCESSING_TIMEOUT_SECS);
+    let mut elapsed: u64 = 0;
+    loop {
+        let existing = launchpad::ppa_source_versions(lpuser, ppa_name, pkg_name).await?;
+        if existing.iter().any(|v| v == version) {
+            return Ok(true);
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(false);
+        }
+        println!(
+            "  Waiting for Launchpad to process the upload ({elapsed}s elapsed, \
+             timeout {UPLOAD_PROCESSING_TIMEOUT_SECS}s)..."
+        );
+        tokio::time::sleep(Duration::from_secs(UPLOAD_PROCESSING_POLL_SECS)).await;
+        elapsed += UPLOAD_PROCESSING_POLL_SECS;
     }
 }
 
@@ -2719,6 +2793,22 @@ async fn upload_to_personal_ppa(
             // version would otherwise be refused before reaching Launchpad.
             ppa::remove_dput_marker(&changes_file)?;
             ppa::dput_to_ppa(&ppa_ref, &changes_file).await?;
+            // dput exiting zero only means the files reached the upload
+            // queue — verify Launchpad actually accepted the upload (a
+            // rejected upload never publishes and is only reported by email).
+            let ppa_version = format!("{base_version}~ppa{ppa_n}");
+            if !wait_for_ppa_publication(lpuser, ppa_name, pkg_name, &ppa_version).await? {
+                return Err(ThermiteError::CommandFailed {
+                    cmd: "personal PPA upload verification".to_owned(),
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: format!(
+                        "Rejected: {ppa_version} was not published to {ppa_ref} within \
+                         {UPLOAD_PROCESSING_TIMEOUT_SECS} s — Launchpad's upload processor \
+                         most likely rejected the upload (check the rejection email)."
+                    ),
+                });
+            }
         }
         Ok(())
     }

@@ -147,6 +147,12 @@ pub fn base_version_already_in_ppa(base_version: &str, existing_versions: &[Stri
 }
 
 /// Whether `dput` output indicates Launchpad rejected the upload.
+///
+/// This only catches rejections the server reports during the dput session.
+/// Most rejections are asynchronous: dput exits zero with clean output and
+/// the upload processor decides later — those produce no output at all and
+/// must be detected by polling for the upload's publication (the workflows'
+/// `wait_for_ppa_publication`).
 pub fn is_rejection(stdout: &str, stderr: &str) -> bool {
     stdout.to_lowercase().contains("reject") || stderr.to_lowercase().contains("reject")
 }
@@ -176,10 +182,11 @@ pub fn remove_dput_marker(changes_file: &Path) -> Result<()> {
 
 /// Upload a source package `.changes` file to a PPA using `dput`.
 ///
-/// Launchpad rejection responses are surfaced as errors even when `dput`
-/// itself exits zero, so callers can react to rejections (e.g. a tarball
-/// filename that already exists in the PPA with different contents) instead
-/// of assuming the upload succeeded.
+/// Rejections the server reports during the session are surfaced as errors
+/// even when `dput` exits zero, so callers can react to them. Note that most
+/// rejections are asynchronous — dput exits zero with clean output and the
+/// rejection arrives by email only — so callers must additionally verify the
+/// upload's publication on Launchpad before treating it as accepted.
 pub async fn dput_to_ppa(ppa_path: &str, changes_file: &Path) -> Result<()> {
     let changes_str = changes_file.to_string_lossy().to_string();
     let output = run_command(
