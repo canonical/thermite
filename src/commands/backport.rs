@@ -2144,8 +2144,9 @@ async fn run_stage0_seed_build(
     // marker is a local convenience guard; Launchpad decides acceptance, so
     // remove it before every upload attempt.
     let mut upload_ppa_name = seed_ppa_name.clone();
+    let mut create_confirmed = false;
     let uploaded_ppa_name = loop {
-        ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, false).await?;
+        ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, create_confirmed).await?;
         let upload_ppa_ref = format!("{lpuser}/{upload_ppa_name}");
         if !confirm_sink(
             params.dry_run,
@@ -2190,6 +2191,9 @@ async fn run_stage0_seed_build(
                     return Ok(None);
                 }
                 upload_ppa_name = next;
+                // The fallback prompt approved both creating the next PPA and
+                // uploading there; skip the duplicate creation confirmation.
+                create_confirmed = true;
             }
             Err(e) => return Err(e),
         }
@@ -2256,7 +2260,7 @@ async fn ensure_seed_ppa_exists(
         println!("  Seed PPA {ppa_ref} already exists on Launchpad.");
         return Ok(());
     }
-    if create_confirmed && !params.dry_run
+    if (create_confirmed && !params.dry_run)
         || confirm_sink(
             params.dry_run,
             "Create stage0 seed PPA",
