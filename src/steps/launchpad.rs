@@ -112,6 +112,52 @@ pub async fn cached_publications(series: &str, source_name: &str) -> Result<Vec<
     Ok(publications)
 }
 
+/// Whether the PPA `owner/name` exists on Launchpad.
+///
+/// A PPA the anonymous client cannot see (e.g. a private PPA) is
+/// indistinguishable from a missing one: both return HTTP 404.
+pub async fn ppa_exists(owner: &str, ppa_name: &str) -> Result<bool> {
+    match launchpad(packages::get_ppa(client(), owner, ppa_name)).await {
+        Ok(_) => Ok(true),
+        Err(ThermiteError::Launchpad(LpError::NotFound(_))) => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Every Debian version ever uploaded of `source_name` to the PPA
+/// `owner/name`, regardless of publication status.
+///
+/// No status filter is applied on purpose: Launchpad rejects reusing a version
+/// that was ever uploaded to a PPA, including `Superseded` and `Deleted`
+/// publications, so every historical version constrains the next `~ppaN`.
+/// A PPA the anonymous client cannot see (HTTP 404) yields an empty list.
+pub async fn ppa_source_versions(
+    owner: &str,
+    ppa_name: &str,
+    source_name: &str,
+) -> Result<Vec<String>> {
+    let params = packages::SourceSearchParams {
+        source_name: Some(source_name),
+        exact_match: true,
+        ..Default::default()
+    };
+    match launchpad(packages::list_ppa_sources(
+        client(),
+        owner,
+        ppa_name,
+        &params,
+    ))
+    .await
+    {
+        Ok(pubs) => Ok(pubs
+            .into_iter()
+            .filter_map(|p| p.source_package_version)
+            .collect()),
+        Err(ThermiteError::Launchpad(LpError::NotFound(_))) => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
 /// List the active Ubuntu series known to Launchpad (short names, e.g.
 /// `"noble"`), served from the on-disk cache when enabled.
 pub async fn cached_active_series() -> Result<Vec<String>> {

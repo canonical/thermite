@@ -424,7 +424,7 @@ pub async fn run(params: &UpdateParams, repo_dir: &Path) -> Result<()> {
         ],
     );
     if prompt_select("Create PPA now?", &["Yes, create PPA", "Skip for now"], 0) == 0 {
-        let ppa_url = ppa::create_ppa(&ppa_name).await?;
+        let ppa_url = ppa::create_ppa(&ppa_name, &[], None).await?;
         if !ppa_url.is_empty() {
             println!("  PPA created: {ppa_url}");
         }

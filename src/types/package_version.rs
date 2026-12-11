@@ -406,7 +406,10 @@ pub fn apply_bump_operation(v: &mut RustcPackageVersion, operation: &BumpOperati
 ///
 /// Returns `(main_part, ppa_number)`. If no PPA suffix is found, returns
 /// the original string and `None`.
-fn strip_ppa_suffix(s: &str) -> (&str, Option<u32>) {
+///
+/// Public so that PPA upload flows can strip an existing `~ppaN` from a
+/// version before appending a fresh suffix (never stacking `~ppa1~ppa2`).
+pub fn strip_ppa_suffix(s: &str) -> (&str, Option<u32>) {
     // Look for the last occurrence of "~ppa" followed by digits.
     if let Some(ppa_pos) = s.rfind("~ppa") {
         let after_ppa = &s[ppa_pos + 4..]; // skip "~ppa"

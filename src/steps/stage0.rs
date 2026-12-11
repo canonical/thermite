@@ -56,11 +56,12 @@ fn upstream_component(version_str: &str) -> &str {
 /// copy of the current tree (a stale seed tree from an aborted run would carry
 /// half-applied state into the seed package). The copy excludes `.git` (the
 /// seed is a throwaway build tree), `.pc` (quilt state — patches are applied
-/// fresh by the build) and any leftover `stage0/` directory. The tree can be
+/// fresh by the build), `stage0/` (recreated by the stage0 rule) and `build/`
+/// (rustbuild output — never part of the source package). The tree can be
 /// several GB; this is a real copy because the seed build mutates shared files
 /// in place.
 ///
-/// The copy is a `tar` stream with the three exclusions anchored to the top
+/// The copy is a `tar` stream with the exclusions anchored to the top
 /// level, so `.git` is never written to disk (it can be hundreds of MB) and
 /// nested directories that happen to share those names survive. The trailing
 /// `rm -rf` is a no-op safety net in case the exclusion patterns ever stop
@@ -79,9 +80,10 @@ pub async fn copy_tree(repo_dir: &Path, seed_repo: &Path) -> Result<()> {
             "set -o pipefail; \
              rm -rf \"$2\" \
              && mkdir -p \"$(dirname \"$2\")\" \"$2\" \
-             && tar -C \"$1\" --exclude=./.git --exclude=./.pc --exclude=./stage0 -cf - . \
+             && tar -C \"$1\" --exclude=./.git --exclude=./.pc --exclude=./stage0 \
+                     --exclude=./build -cf - . \
              | tar -C \"$2\" -xf - \
-             && rm -rf \"$2\"/.git \"$2\"/.pc \"$2\"/stage0",
+             && rm -rf \"$2\"/.git \"$2\"/.pc \"$2\"/stage0 \"$2\"/build",
             "copy-tree",
             &src,
             &dst,
@@ -96,10 +98,21 @@ pub async fn copy_tree(repo_dir: &Path, seed_repo: &Path) -> Result<()> {
 /// Hard-link `from` to `to`, falling back to a full copy when the files live
 /// on different filesystems.
 ///
+/// Any existing destination is removed first: `hard_link` fails with `EEXIST`
+/// when `to` exists, and `fs::copy` onto a destination that is hardlinked to
+/// `from` itself truncates the shared inode — a self-copy through the link
+/// that leaves both names empty (this is how a seed-build re-run zeroed the
+/// ordinary orig tarballs).
+///
 /// # Errors
 ///
-/// Returns any I/O error raised by the link or copy.
+/// Returns any I/O error raised by the remove, link or copy.
 pub fn link_or_copy(from: &Path, to: &Path) -> Result<()> {
+    match std::fs::remove_file(to) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(()) => {}
+    }
     if std::fs::hard_link(from, to).is_ok() {
         return Ok(());
     }
@@ -155,6 +168,71 @@ pub async fn place_base_tarballs(
     Ok(())
 }
 
+/// The `DEB_*` variables dpkg's `/usr/share/dpkg/architecture.mk` exports
+/// (BUILD/HOST/TARGET machines, plus the packaging's RUST_TYPE extras).
+///
+/// dpkg-architecture gives these environment variables precedence over its
+/// `-a <arch>` flag, and dpkg's make snippet exports every one of them. Once
+/// `debian/rules` has included it, any `dpkg-architecture -a <arch> -q...`
+/// query — such as the per-architecture mapping in
+/// `debian/architecture-test.mk` that `make_orig-stage0_tarball.sh` relies on
+/// — silently returns the *build* architecture instead, so the stage0 tarball
+/// ends up with x86_64 binaries only. Exporting the variables **empty** makes
+/// dpkg's `?=` lazy definitions keep the empty value, and dpkg-architecture
+/// ignores an empty variable, so the per-arch queries compute the requested
+/// architecture again.
+const DPKG_ARCH_VARS: &[&str] = &[
+    "DEB_BUILD_ARCH",
+    "DEB_BUILD_ARCH_ABI",
+    "DEB_BUILD_ARCH_LIBC",
+    "DEB_BUILD_ARCH_OS",
+    "DEB_BUILD_ARCH_CPU",
+    "DEB_BUILD_ARCH_BITS",
+    "DEB_BUILD_ARCH_ENDIAN",
+    "DEB_BUILD_GNU_CPU",
+    "DEB_BUILD_GNU_SYSTEM",
+    "DEB_BUILD_GNU_TYPE",
+    "DEB_BUILD_MULTIARCH",
+    "DEB_BUILD_RUST_TYPE",
+    "DEB_HOST_ARCH",
+    "DEB_HOST_ARCH_ABI",
+    "DEB_HOST_ARCH_LIBC",
+    "DEB_HOST_ARCH_OS",
+    "DEB_HOST_ARCH_CPU",
+    "DEB_HOST_ARCH_BITS",
+    "DEB_HOST_ARCH_ENDIAN",
+    "DEB_HOST_GNU_CPU",
+    "DEB_HOST_GNU_SYSTEM",
+    "DEB_HOST_GNU_TYPE",
+    "DEB_HOST_MULTIARCH",
+    "DEB_HOST_RUST_TYPE",
+    "DEB_TARGET_ARCH",
+    "DEB_TARGET_ARCH_ABI",
+    "DEB_TARGET_ARCH_LIBC",
+    "DEB_TARGET_ARCH_OS",
+    "DEB_TARGET_ARCH_CPU",
+    "DEB_TARGET_ARCH_BITS",
+    "DEB_TARGET_ARCH_ENDIAN",
+    "DEB_TARGET_GNU_CPU",
+    "DEB_TARGET_GNU_SYSTEM",
+    "DEB_TARGET_GNU_TYPE",
+    "DEB_TARGET_MULTIARCH",
+    "DEB_TARGET_RUST_TYPE",
+];
+
+/// The Rust triples the stage0 tarball must contain toolchains for: the
+/// default `upstream_bootstrap_arch` list of `make_orig-stage0_tarball.sh`
+/// mapped through `debian/architecture.mk`'s `rust_cpu` substitutions.
+const STAGE0_RUST_TRIPLES: &[&str] = &[
+    "x86_64-unknown-linux-gnu",      // amd64
+    "aarch64-unknown-linux-gnu",     // arm64
+    "armv7-unknown-linux-gnueabihf", // armhf
+    "i686-unknown-linux-gnu",        // i386
+    "powerpc64le-unknown-linux-gnu", // ppc64el
+    "s390x-unknown-linux-gnu",       // s390x
+    "riscv64gc-unknown-linux-gnu",   // riscv64
+];
+
 /// Run `debian/rules source_orig-stage0` and rename the resulting tarball.
 ///
 /// Requires `RUST_BOOTSTRAP_DIR` to point at a local rustup toolchain of the
@@ -164,11 +242,18 @@ pub async fn place_base_tarballs(
 /// which is then renamed to the packaging filename convention
 /// `rustc-<X.Y>_<upstream>.orig-stage0.tar.xz`.
 ///
-/// Returns the path to the renamed stage0 tarball.
+/// The rule runs with every exported `DEB_*` variable set to the empty string
+/// (see `DPKG_ARCH_VARS`) so its per-architecture downloads resolve the
+/// requested architectures instead of the build architecture.
+///
+/// Returns the path to the renamed stage0 tarball, verified to contain a
+/// toolchain for every architecture (see
+/// [`verify_stage0_tarball_arches`]).
 ///
 /// # Errors
 ///
-/// Returns an error when the rule fails or the expected tarball is not found.
+/// Returns an error when the rule fails, the expected tarball is not found,
+/// or the tarball does not cover every architecture.
 pub async fn generate_stage0_tarball(
     seed_repo: &Path,
     rust_bootstrap_dir: &Path,
@@ -178,13 +263,9 @@ pub async fn generate_stage0_tarball(
     let parent = seed_repo.parent().unwrap_or(seed_repo);
     let bootstrap_str = rust_bootstrap_dir.to_string_lossy().to_string();
     info!("generating stage0 tarball (downloads upstream binaries; slow)");
-    run_command(
-        "debian/rules",
-        &["source_orig-stage0"],
-        seed_repo,
-        &[("RUST_BOOTSTRAP_DIR", &bootstrap_str)],
-    )
-    .await?;
+    let mut env: Vec<(&str, &str)> = DPKG_ARCH_VARS.iter().map(|var| (*var, "")).collect();
+    env.push(("RUST_BOOTSTRAP_DIR", &bootstrap_str));
+    run_command("debian/rules", &["source_orig-stage0"], seed_repo, &env).await?;
 
     // The rule writes `../rustc_<upstream>.orig-stage0.tar.xz` (source package
     // name without the version suffix). Find it and rename it to the packaging
@@ -193,7 +274,166 @@ pub async fn generate_stage0_tarball(
     let upstream = upstream_component(seed_version);
     let dest = parent.join(format!("rustc-{rust_short}_{upstream}.orig-stage0.tar.xz"));
     std::fs::rename(&produced, &dest)?;
+    verify_stage0_tarball_arches(&dest).await?;
     Ok(dest)
+}
+
+/// Verify that the generated stage0 tarball bundles a toolchain for every
+/// architecture the seed PPA build needs.
+///
+/// On the Launchpad builder, `HAVE_BINARY_TARBALL` in `debian/rules` matches
+/// `stage0/*/*<rust type>*` to decide that the bundled stage0 supplies the
+/// bootstrap compiler for that architecture. A tarball missing an
+/// architecture leaves the builder without one: the seed package has the
+/// `rustc-`/`cargo-` Build-Depends commented out, `RUST_BOOTSTRAP_DIR` is
+/// empty, and the build fails with "no cargo executable found at
+/// /bin/cargo". Verifying here — before the upload — turns an hours-later
+/// PPA failure into an immediate error.
+///
+/// # Errors
+///
+/// Returns [`ThermiteError::CommandFailed`] naming the missing
+/// architectures when the tarball does not cover all of them.
+pub async fn verify_stage0_tarball_arches(tarball: &Path) -> Result<()> {
+    let tarball_str = tarball.to_string_lossy().to_string();
+    let listing = run_command("tar", &["-tf", &tarball_str], Path::new("."), &[]).await?;
+    let missing: Vec<&str> = STAGE0_RUST_TRIPLES
+        .iter()
+        .copied()
+        .filter(|triple| {
+            let suffix = format!("-{triple}.tar.xz");
+            !listing
+                .stdout
+                .lines()
+                .any(|member| member.ends_with(&suffix))
+        })
+        .collect();
+    if !missing.is_empty() {
+        return Err(ThermiteError::CommandFailed {
+            cmd: "stage0 tarball verification".to_owned(),
+            code: 0,
+            stdout: String::new(),
+            stderr: format!(
+                "the stage0 tarball is missing toolchains for: {}\n\
+                 The seed PPA build would fail on those architectures with\n\
+                 'no cargo executable found at /bin/cargo'.\n\
+                 The source_orig-stage0 rule's per-architecture downloads are\n\
+                 silently broken when dpkg's exported DEB_* environment\n\
+                 variables override dpkg-architecture's -a flag; thermite\n\
+                 clears them while running the rule, so investigate the rule\n\
+                 output above if this error appears.\n\
+                 See the backport runbook, Appendix D.2.",
+                missing.join(", ")
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Remove the `build/` artifacts that `debian/rules source_orig-stage0` leaves
+/// in the tree — the official docs' "clean up any modified files, with the
+/// exception of the newly created `stage0` directory, which should be kept".
+///
+/// The rule stages the downloaded dist tarballs in `stage0/` (which matches
+/// the `orig-stage0` component tarball dpkg-source unpacks there, and must be
+/// kept) and materialises rustbuild's cache layout under `build/`: a
+/// `build/cache -> ../stage0` symlink and the extracted toolchain under
+/// `build/<triple>/stage0/`. Nothing under `build/` is covered by the patch
+/// series, so `dpkg-source -b` fails with "unrepresentable changes to source"
+/// when they are left in place; the real build recreates them from the
+/// `orig-stage0` tarball.
+///
+/// # Errors
+///
+/// Returns any I/O error raised while removing the directory.
+pub fn clean_rule_artifacts(seed_repo: &Path) -> Result<()> {
+    let build_dir = seed_repo.join("build");
+    if build_dir.exists() {
+        info!(
+            "removing {} (source_orig-stage0 leftover)",
+            build_dir.display()
+        );
+        std::fs::remove_dir_all(&build_dir)?;
+        println!("  Removed source_orig-stage0 build/ leftovers.");
+    }
+    Ok(())
+}
+
+/// Whether a Git-tracked path is one of the temporary/backup files that
+/// `dh_clean` deletes from the tree (mirrors the `find` predicate in
+/// debhelper's dh_clean; VCS-directory pruning is unnecessary because only
+/// tracked paths are considered).
+fn is_dh_clean_temp_file(path: &str) -> bool {
+    let name = path.rsplit_once('/').map_or(path, |(_, name)| name);
+    (name.starts_with('#') && name.ends_with('#') && name.len() >= 2)
+        || name.ends_with('~')
+        || name == "DEADJOE"
+        || name.ends_with(".orig")
+        || name.ends_with(".rej")
+        || name.ends_with(".bak")
+        || name == ".SUMS"
+        || name == "TAGS"
+        || (path.contains("/.deps/") && name.ends_with(".P"))
+}
+
+/// Restore Git-tracked files that the `source_orig-stage0` rule deleted.
+///
+/// The rule runs `debian/rules clean`, and `dh_clean` removes editor and
+/// backup artifacts (`*.bak`, `*.orig`, `*.rej`, `*~`, ...) from the whole
+/// tree — including upstream test fixtures such as LLVM's `*.ll.bak` files,
+/// which the orig tarball contains and `dpkg-source -b` therefore expects in
+/// the tree. Without this restore the seed source build aborts with
+/// "unexpected upstream changes". Only tracked paths are restored, so
+/// untracked junk stays deleted (its absence is what dpkg-source wants).
+///
+/// Returns the number of restored files.
+///
+/// # Errors
+///
+/// Returns any command or I/O error raised while listing tracked files or
+/// copying.
+pub async fn restore_dh_clean_deletions(repo_dir: &Path, seed_repo: &Path) -> Result<usize> {
+    let tracked = run_command("git", &["ls-files", "-z"], repo_dir, &[]).await?;
+    let mut restored = 0;
+    for path in tracked.stdout.split('\0').filter(|p| !p.is_empty()) {
+        if !is_dh_clean_temp_file(path) {
+            continue;
+        }
+        let seed_path = seed_repo.join(path);
+        if seed_path.exists() {
+            continue;
+        }
+        let source = repo_dir.join(path);
+        if let Some(parent) = seed_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(&source, &seed_path)?;
+        restored += 1;
+    }
+    if restored > 0 {
+        println!(
+            "  Restored {restored} file(s) deleted by dh_clean during \
+             source_orig-stage0 (e.g. upstream *.bak test fixtures)."
+        );
+    }
+    Ok(restored)
+}
+
+/// The next seed PPA name in the fallback sequence.
+///
+/// Tarball filenames come from the version string, so when Launchpad rejects
+/// a seed upload because a same-named tarball already exists with different
+/// contents (e.g. after a regenerated stage0 tarball), the upload continues
+/// in the next PPA of the sequence: `rustc-X.Y-<release>-stage0` →
+/// `...-stage0-2` → `...-stage0-3` → ... Returns `None` past `-stage0-9` or
+/// for names outside the sequence.
+pub fn next_seed_ppa_name(current: &str) -> Option<String> {
+    if let Some(base) = current.strip_suffix("-stage0") {
+        return Some(format!("{base}-stage0-2"));
+    }
+    let (base, n) = current.rsplit_once('-')?;
+    let n: u32 = n.parse().ok()?;
+    (n < 9).then(|| format!("{base}-{}", n + 1))
 }
 
 /// Find the newest entry in `dir` whose name starts with `prefix` and ends
@@ -665,7 +905,7 @@ mod tests {
         ));
         let src = tmp.join("src");
         let dst = tmp.join("dst/repo");
-        for dir in ["src/stage0", "src/other", ".git", ".pc", "stage0"] {
+        for dir in ["src/stage0", "src/other", ".git", ".pc", "stage0", "build"] {
             std::fs::create_dir_all(src.join(dir)).unwrap();
         }
         std::fs::write(src.join("README"), "top").unwrap();
@@ -674,6 +914,7 @@ mod tests {
         std::fs::write(src.join("src/other/g"), "other").unwrap();
         std::fs::write(src.join(".git/HEAD"), "git").unwrap();
         std::fs::write(src.join("stage0/blob"), "binaries").unwrap();
+        std::fs::write(src.join("build/artifact"), "rustbuild output").unwrap();
         symlink("README", src.join("link")).unwrap();
 
         // A stale destination must be replaced wholesale.
@@ -697,10 +938,281 @@ mod tests {
         assert!(!dst.join(".git").exists());
         assert!(!dst.join(".pc").exists());
         assert!(!dst.join("stage0").exists());
+        assert!(!dst.join("build").exists());
         assert!(
             !dst.join("stale").exists(),
             "stale destination content must be replaced"
         );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dpkg_arch_vars_cover_the_exported_set() {
+        for machine in ["BUILD", "HOST", "TARGET"] {
+            for var in [
+                "ARCH",
+                "ARCH_ABI",
+                "ARCH_LIBC",
+                "ARCH_OS",
+                "ARCH_CPU",
+                "ARCH_BITS",
+                "ARCH_ENDIAN",
+                "GNU_CPU",
+                "GNU_SYSTEM",
+                "GNU_TYPE",
+                "MULTIARCH",
+            ] {
+                let name = format!("DEB_{machine}_{var}");
+                assert!(
+                    DPKG_ARCH_VARS.contains(&name.as_str()),
+                    "DPKG_ARCH_VARS is missing {name}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn verify_stage0_tarball_arches_accepts_complete_tarball() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-verify-ok-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let dir = tmp.join("2026-05-28");
+        std::fs::create_dir_all(&dir).unwrap();
+        for triple in STAGE0_RUST_TRIPLES {
+            std::fs::write(dir.join(format!("rustc-1.96.0-{triple}.tar.xz")), b"x").unwrap();
+        }
+        let tarball = tmp.join("stage0.tar");
+        run_command(
+            "tar",
+            &[
+                "-cf",
+                tarball.to_string_lossy().as_ref(),
+                "-C",
+                tmp.to_string_lossy().as_ref(),
+                "2026-05-28",
+            ],
+            Path::new("."),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        verify_stage0_tarball_arches(&tarball).await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn verify_stage0_tarball_arches_reports_missing_architectures() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-verify-bad-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let dir = tmp.join("2026-05-28");
+        std::fs::create_dir_all(&dir).unwrap();
+        // Only amd64, like the broken tarball that reached the PPA.
+        std::fs::write(
+            dir.join("rustc-1.96.0-x86_64-unknown-linux-gnu.tar.xz"),
+            b"x",
+        )
+        .unwrap();
+        let tarball = tmp.join("stage0.tar");
+        run_command(
+            "tar",
+            &[
+                "-cf",
+                tarball.to_string_lossy().as_ref(),
+                "-C",
+                tmp.to_string_lossy().as_ref(),
+                "2026-05-28",
+            ],
+            Path::new("."),
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let err = verify_stage0_tarball_arches(&tarball)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("powerpc64le-unknown-linux-gnu")
+                && err.contains("riscv64gc-unknown-linux-gnu"),
+            "error must name the missing architectures: {err}"
+        );
+        assert!(
+            !err.contains("x86_64-unknown-linux-gnu,"),
+            "present architectures must not be listed: {err}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn link_or_copy_replaces_existing_destination_without_corrupting_source() {
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-link-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let src = tmp.join("rustc_1.97.orig.tar.xz");
+        let dst = tmp.join("rustc_1.97~stage0.orig.tar.xz");
+        std::fs::write(&src, b"tarball bytes").unwrap();
+
+        // First run: fresh link.
+        link_or_copy(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dst).unwrap().ino(),
+            std::fs::metadata(&src).unwrap().ino(),
+            "a fresh destination must be hard-linked"
+        );
+
+        // Re-run with the destination already present and hardlinked to the
+        // source: the old implementation fell back to fs::copy, truncated the
+        // shared inode, and left both files empty.
+        link_or_copy(&src, &dst).unwrap();
+        assert_eq!(
+            std::fs::read(&src).unwrap(),
+            b"tarball bytes",
+            "the source tarball must survive a re-link"
+        );
+        assert_eq!(
+            std::fs::read(&dst).unwrap(),
+            b"tarball bytes",
+            "the destination must survive a re-link"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn next_seed_ppa_name_walks_the_fallback_sequence() {
+        assert_eq!(
+            next_seed_ppa_name("rustc-1.97-jammy-stage0").as_deref(),
+            Some("rustc-1.97-jammy-stage0-2")
+        );
+        assert_eq!(
+            next_seed_ppa_name("rustc-1.97-jammy-stage0-2").as_deref(),
+            Some("rustc-1.97-jammy-stage0-3")
+        );
+        assert_eq!(next_seed_ppa_name("rustc-1.97-jammy-stage0-9"), None);
+        assert_eq!(next_seed_ppa_name("rustc-1.97-jammy"), None);
+    }
+
+    #[test]
+    fn is_dh_clean_temp_file_matches_debhelper_patterns() {
+        assert!(is_dh_clean_temp_file(
+            "src/llvm-project/llvm/test/CodeGen/SPIRV/llvm-intrinsics/constrained-comparison.ll.bak"
+        ));
+        assert!(is_dh_clean_temp_file("vendor/libc-0.2/Cargo.toml.orig"));
+        assert!(is_dh_clean_temp_file("foo.rej"));
+        assert!(is_dh_clean_temp_file("foo.c~"));
+        assert!(is_dh_clean_temp_file(".config.swp~"));
+        assert!(is_dh_clean_temp_file("#notes#"));
+        assert!(is_dh_clean_temp_file("DEADJOE"));
+        assert!(is_dh_clean_temp_file("TAGS"));
+        assert!(is_dh_clean_temp_file(".SUMS"));
+        assert!(is_dh_clean_temp_file("vendor/x/.deps/foo.P"));
+        assert!(!is_dh_clean_temp_file("src/main.rs"));
+        assert!(!is_dh_clean_temp_file("vendor/libc/build.rs"));
+        assert!(!is_dh_clean_temp_file("#just-a-hash-start"));
+        assert!(!is_dh_clean_temp_file("+3"));
+    }
+
+    /// Only git-tracked deletions are restored: untracked backup junk stays
+    /// deleted, which is what dpkg-source expects. Uses real git, skipped
+    /// when git is not installed.
+    #[tokio::test]
+    async fn restore_dh_clean_deletions_restores_tracked_only() {
+        if crate::shell::which("git").is_err() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-restore-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        let repo = tmp.join("repo");
+        let seed = tmp.join("seed");
+        std::fs::create_dir_all(repo.join("src/llvm-project")).unwrap();
+        std::fs::create_dir_all(&seed).unwrap();
+        std::fs::write(repo.join("src/llvm-project/test.ll.bak"), "fixture").unwrap();
+        std::fs::write(repo.join("src/llvm-project/junk.bak"), "untracked").unwrap();
+
+        crate::shell::run_command("git", &["init", "-q"], &repo, &[])
+            .await
+            .unwrap();
+        crate::shell::run_command("git", &["add", "src/llvm-project/test.ll.bak"], &repo, &[])
+            .await
+            .unwrap();
+
+        let restored = restore_dh_clean_deletions(&repo, &seed).await.unwrap();
+
+        assert_eq!(restored, 1, "only the tracked fixture must be restored");
+        assert_eq!(
+            std::fs::read_to_string(seed.join("src/llvm-project/test.ll.bak")).unwrap(),
+            "fixture"
+        );
+        assert!(
+            !seed.join("src/llvm-project/junk.bak").exists(),
+            "untracked junk must not be restored"
+        );
+
+        // A second pass is a no-op.
+        let restored = restore_dh_clean_deletions(&repo, &seed).await.unwrap();
+        assert_eq!(restored, 0, "the restore must be idempotent");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn clean_rule_artifacts_removes_build_and_keeps_stage0() {
+        let tmp = std::env::temp_dir().join(format!(
+            "thermite-stage0-clean-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(tmp.join("build/x86_64-unknown-linux-gnu/stage0/bin")).unwrap();
+        std::fs::create_dir_all(tmp.join("stage0/2026-05-28")).unwrap();
+        std::os::unix::fs::symlink("../stage0", tmp.join("build/cache")).unwrap();
+        std::fs::write(
+            tmp.join("build/x86_64-unknown-linux-gnu/stage0/bin/cargo"),
+            "bin",
+        )
+        .unwrap();
+        std::fs::write(tmp.join("stage0/2026-05-28/rustc.tar.xz"), "cached").unwrap();
+
+        clean_rule_artifacts(&tmp).unwrap();
+
+        assert!(
+            !tmp.join("build").exists(),
+            "the rustbuild cache layout must be removed"
+        );
+        assert!(
+            tmp.join("stage0/2026-05-28/rustc.tar.xz").exists(),
+            "the stage0 staging directory must be kept"
+        );
+
+        // A second pass (no build/ left) must be a no-op.
+        clean_rule_artifacts(&tmp).unwrap();
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

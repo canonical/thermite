@@ -1688,6 +1688,51 @@ mv ../rustc_<...>.orig-stage0.tar.xz \
    ../rustc-<X.Y>_<X.Y.Z>+dfsg~<release_number>~stage0.orig-stage0.tar.xz
 ```
 
+Then clean up the files the rule left behind, keeping the `stage0/` directory
+(the official docs' "clean up any modified files, with the exception of the
+newly created `stage0` directory"). The rule stages the downloaded dist
+tarballs in `stage0/` — which matches the `orig-stage0` component tarball and
+must be kept — but also materialises rustbuild's cache layout under `build/`:
+a `build/cache -> ../stage0` symlink and the extracted toolchain under
+`build/<triple>/stage0/`. Remove `build/` before building the source package,
+or `dpkg-source -b` fails with "unrepresentable changes to source":
+
+```shell
+rm -rf build
+```
+
+Note that the rule's `make clean` also runs `dh_clean`, which deletes editor
+and backup files (`*.bak`, `*.orig`, `*.rej`, `*~`, ...) from the whole tree —
+including upstream test fixtures such as LLVM's `*.ll.bak` files that the orig
+tarball contains. Restore the tracked ones before building the source package,
+or `dpkg-source -b` aborts with "unexpected upstream changes":
+
+```shell
+git ls-files -z '*.bak' '*.orig' '*.rej' '*~' | xargs -0 -r git restore --
+```
+
+The rule's per-architecture downloads are also silently broken on newer dpkg:
+`/usr/share/dpkg/architecture.mk` exports every `DEB_*` variable, and
+`dpkg-architecture` gives those environment variables precedence over its
+`-a <arch>` flag, so `debian/architecture-test.mk` always reports the *build*
+architecture and the tarball ends up containing x86_64 binaries only. Run the
+rule with the `DEB_*` variables exported empty (dpkg-architecture ignores
+empty values), and verify the resulting tarball bundles a toolchain for every
+architecture — on the Launchpad builder, a missing architecture fails with
+"no cargo executable found at /bin/cargo":
+
+```shell
+for m in BUILD HOST TARGET; do
+  for v in ARCH ARCH_ABI ARCH_LIBC ARCH_OS ARCH_CPU ARCH_BITS ARCH_ENDIAN \
+           GNU_CPU GNU_SYSTEM GNU_TYPE MULTIARCH RUST_TYPE; do
+    export "DEB_${m}_${v}="
+  done
+done
+debian/rules source_orig-stage0
+tar -tf ../rustc-<X.Y>_<X.Y.Z>+dfsg~<release_number>~stage0.orig-stage0.tar.xz \
+  | grep -c 'tar.xz$'   # expect 21: 3 toolchain tarballs x 7 architectures
+```
+
 > **Pre-condition:** `RUST_BOOTSTRAP_DIR` must point to a local toolchain at version `<X.Y.Z>`.  
 > **On failure:** If the rule cannot download binaries, check network access and that the
 > upstream release exists at `https://static.rust-lang.org/dist/`.
@@ -1745,6 +1790,20 @@ Comment out the two lines that would otherwise abort the build when no packaged 
 Upload to a personal PPA following § 3.8 (adding `~stage0` to the version suffix as per § D.1).
 The stage0 tarball is large; expect upload and build times to be significantly longer than normal.
 
+> **Launchpad PPA filenames are immutable.** A source package's tarball
+> filenames come from the version string's upstream component, which the
+> `~ppaN` upload suffix does not change. If a stage0 tarball must be
+> regenerated with different contents (e.g. after fixing a broken
+> per-architecture download), the same filename can never be re-uploaded to
+> the PPA that received the previous contents — Launchpad rejects the upload
+> with "File ... already exists in ..., but uploaded version has different
+> contents", and deleting the source package does not free the filename.
+> Continue in the next PPA of the sequence (`rustc-<X.Y>-<release>-stage0-2`,
+> `-stage0-3`, ...), created with the same configuration, and point the second
+> build's PPA dependency at the PPA that actually holds the good seed. Also
+> remove dput's `<changes>.ppa.upload` marker before re-uploading the same
+> `.changes` file: dput writes it even for uploads Launchpad rejects.
+>
 > **Ensures:** The package builds successfully using the pre-built stage0 binaries. The resulting
 > binary package is the bootstrapping compiler for the second build.
 
