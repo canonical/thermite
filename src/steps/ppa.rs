@@ -151,6 +151,29 @@ pub fn is_rejection(stdout: &str, stderr: &str) -> bool {
     stdout.to_lowercase().contains("reject") || stderr.to_lowercase().contains("reject")
 }
 
+/// Remove dput's `.ppa.upload` marker for `changes_file`, when present.
+///
+/// dput writes the marker after every upload attempt — including uploads
+/// Launchpad rejects — and refuses to re-upload the same `.changes` file
+/// while its marker exists. The marker is a local convenience guard;
+/// Launchpad decides acceptance, so remove it before every upload attempt
+/// (re-uploads and post-rejection fallbacks included).
+///
+/// # Errors
+///
+/// Returns any I/O error raised while removing the marker.
+pub fn remove_dput_marker(changes_file: &Path) -> Result<()> {
+    let marker = changes_file.with_extension("ppa.upload");
+    if marker.exists() {
+        std::fs::remove_file(&marker)?;
+        println!(
+            "  Removed dput marker {} — a previous upload of this .changes was attempted.",
+            marker.display()
+        );
+    }
+    Ok(())
+}
+
 /// Upload a source package `.changes` file to a PPA using `dput`.
 ///
 /// Launchpad rejection responses are surfaced as errors even when `dput`
@@ -242,6 +265,33 @@ mod tests {
             "ppa:rust-toolchain/staging,ppa:jdoe/rustc-1.92-jammy-stage0"
         );
         assert_eq!(ppa_dependencies_arg(&[]), "");
+    }
+
+    #[test]
+    fn remove_dput_marker_removes_only_when_present() {
+        let dir = std::env::temp_dir().join(format!(
+            "thermite-dput-marker-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let changes = dir.join("foo_1.0_source.changes");
+        std::fs::write(&changes, b"changes").unwrap();
+
+        // No marker: a no-op.
+        remove_dput_marker(&changes).unwrap();
+        assert!(changes.exists(), "the .changes file must not be touched");
+
+        // Marker present: removed, and a second pass is a no-op.
+        std::fs::write(changes.with_extension("ppa.upload"), b"log").unwrap();
+        remove_dput_marker(&changes).unwrap();
+        assert!(!changes.with_extension("ppa.upload").exists());
+        remove_dput_marker(&changes).unwrap();
+        assert!(changes.exists(), "the .changes file must not be touched");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

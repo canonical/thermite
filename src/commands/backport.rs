@@ -2123,26 +2123,18 @@ async fn run_stage0_seed_build(
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
 
-    // dput refuses to re-upload a `.changes` file it has already uploaded
-    // once (its `.ppa.upload` marker) — and the marker is written even when
-    // Launchpad REJECTS the upload, which is exactly the fallback case. The
-    // marker is a local convenience guard; Launchpad decides acceptance, so
-    // remove it before uploading.
-    let dput_marker = seed_changes.with_extension("ppa.upload");
-    if !params.dry_run && dput_marker.exists() {
-        std::fs::remove_file(&dput_marker)?;
-        println!(
-            "  Removed dput marker {} — a previous upload of this .changes was attempted.",
-            dput_marker.display()
-        );
-    }
-
     // Upload, falling back to the next seed PPA when Launchpad rejects the
     // upload: tarball filenames come from the version string, so a regenerated
     // stage0 tarball (same name, different contents) can never re-enter a PPA
     // that already received the previous contents. The fallback continues in
     // rustc-<X.Y>-<release>-stage0-2, -stage0-3, ...; every downstream phase
     // uses whichever seed PPA the upload actually landed in.
+    //
+    // dput refuses to re-upload a `.changes` file it has already uploaded
+    // once (its `.ppa.upload` marker) — and the marker is written even when
+    // Launchpad REJECTS the upload, which is exactly the fallback case. The
+    // marker is a local convenience guard; Launchpad decides acceptance, so
+    // remove it before every upload attempt.
     let mut upload_ppa_name = seed_ppa_name.clone();
     let uploaded_ppa_name = loop {
         ensure_seed_ppa_exists(params, lpuser, &upload_ppa_name, false).await?;
@@ -2157,6 +2149,7 @@ async fn run_stage0_seed_build(
         ) {
             break upload_ppa_name;
         }
+        ppa::remove_dput_marker(&seed_changes)?;
         match ppa::dput_to_ppa(&upload_ppa_ref, &seed_changes).await {
             Ok(()) => {
                 println!("  Uploaded stage0 seed to {upload_ppa_ref}.");
