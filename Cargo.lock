@@ -1839,7 +1839,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tokio",
  "toml",
- "ubuntu-info-rust",
+ "ubuntu-info-rust 0.3.1",
  "unit-prefix",
  "url",
  "windows-native-keyring-store",
@@ -3443,7 +3443,7 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
- "ubuntu-info-rust",
+ "ubuntu-info-rust 0.5.0",
 ]
 
 [[package]]
@@ -3757,6 +3757,15 @@ name = "ubuntu-info-rust"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e4389e650cf5952f40e6261b7841e5d7d48b7aa49d307611ec1d8ddc4d7b0c2a"
+dependencies = [
+ "phf 0.14.0",
+]
+
+[[package]]
+name = "ubuntu-info-rust"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "422050a09a8e56963959aff97909a4511d4326899ea8ce36a5c15e95382a715b"
 dependencies = [
  "phf 0.14.0",
 ]
